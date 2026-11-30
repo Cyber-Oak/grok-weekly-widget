@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""Desktop widget for Gemini (Neon) usage in the Antigravity CLI.
+
+Sits on the wallpaper like the Grok and Claude usage cards: no title bar,
+under other windows, stacked in the same column directly above the Claude
+card (or above the Grok card, or in their reserved spot if neither runs).
+It starts with the session.
+
+The quota comes from the Antigravity CLI itself. `agy` answers its
+read-only /usage slash command in print mode without calling a model:
+
+    agy -p /usage --output-format json --log-file /dev/null
+
+That command reports per-group quota buckets (remaining fraction and reset
+time). This widget never reads Antigravity's login or tokens; agy loads its
+own keyring session and refreshes it itself.
+
+Only the Gemini group's 5-hour bucket is shown. Buckets for the "Claude and
+GPT models" group are always ignored, and so is any weekly bucket. If the
+Gemini 5-hour bucket is missing, the card says so instead of drawing a
+meter. Refreshes every 10 minutes and backs off on rate limits. Set
+NEON_DEBUG=1 to print why a refresh failed to stderr.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import ctypes.util
+import fcntl
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+import tkinter.font as tkfont
+from datetime import datetime, timedelta, timezone
+
+SESSION_BUCKET_ID = "gemini-5h"
+SESSION_WINDOW = "5h"
+# Quota groups and buckets that must never be shown on this card.
+EXCLUDED_WORDS = ("claude", "gpt", "anthropic", "openai")
+EXCLUDED_BUCKET_PREFIXES = ("3p",)
+
+NOT_INSTALLED_MSG = "agy not found, install Antigravity CLI"
+NOT_SIGNED_IN_MSG = "not signed in, run agy"
+CHANGED_MSG = "usage data changed"
+NO_SESSION_MSG = "Gemini session quota not reported by agy"
+UNAVAILABLE_MSG = "usage unavailable"
+RATE_LIMITED_MSG = "rate limited, backing off"
+
+REFRESH_MS = 10 * 60 * 1000
+RETRY_MS = 60 * 1000
+SIGNED_OUT_RETRY_MS = 5 * 60 * 1000
+BACKOFF_START_MS = 2 * 60 * 1000
+BACKOFF_MAX_MS = 30 * 60 * 1000
+PLACE_MS = 15 * 1000
+AGY_TIMEOUT_S = 45
+MAX_OUTPUT = 1_000_000
+
+# Card geometry is shared with grok-weekly-widget and claude-usage-widget so
+# the three stack as one column: same width and right edge.
+CARD_W = 261
+EDGE_GAP = 5
+PANEL_GAP = 6
+STACK_GAP = 6
+GROK_RESERVE = 78
+CLAUDE_RESERVE = 118
+PAD_X = 12
+PAD_Y = 9
+BAR_H = 6
+ALPHA = 0.94
+
+GROK_TITLE = "Grok usage"
+CLAUDE_TITLE = "Claude usage"
+WINDOW_TITLE = "Neon usage"
+
+BG = "#16171a"
+BORDER = "#2c2d33"
+FG = "#f4f4f5"
+FG_DIM = "#b4b4bd"
+FG_MUTED = "#7c7c87"
+TRACK = "#2a2b31"
+ACCENT = "#c084fc"
+GREEN = "#3dd68c"
+AMBER = "#f5b942"
+RED = "#ff5d64"
+ERROR_FG = "#ffd0cc"
+
+MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+class UsageError(Exception):
+    def __init__(self, message: str, retry_ms: int | None = None, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.retry_ms = retry_ms
+        self.rate_limited = rate_limited
+
+
+class WindowUsage:
+    def __init__(self, percent: float, resets_at: datetime | None) -> None:
+        self.percent = percent
+        self.resets_at = resets_at
+
+
+class Result:
+    def __init__(
+        self,
+        ok: bool,
+        text: str,
+        session: WindowUsage | None,
+        retry_ms: int | None = None,
+        rate_limited: bool = False,
+    ) -> None:
+        self.ok = ok
+        self.text = text
+        self.session = session
+        self.retry_ms = retry_ms
+        self.rate_limited = rate_limited
+
+
+def agy_path() -> str | None:
+    override = os.environ.get("NEON_AGY_BIN")
+    candidates = [os.path.expanduser(override)] if override else []
+    found = shutil.which("agy")
+    if found:
+        candidates.append(found)
+    # Autostart sessions often lack ~/.local/bin on PATH.
+    candidates.append(os.path.expanduser("~/.local/bin/agy"))
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dot = text.find(".")
+    if dot != -1:
+        end = dot + 1
+        while end < len(text) and text[end].isdigit():
+            end += 1
+        text = text[: dot + 1] + text[dot + 1 : end][:6] + text[end:]
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    # agy reports the Unix epoch for a window that has not started.
+    if parsed.year < 2000:
+        return None
+    return parsed
+
+
+def as_fraction(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number != number or number < 0 or number > 1:
+        return None
+    return number
+
+
+def _excluded(*texts: object) -> bool:
+    for text in texts:
+        if isinstance(text, str) and any(word in text.lower() for word in EXCLUDED_WORDS):
+            return True
+    return False
+
+
+def is_gemini_group(group: dict) -> bool:
+    name = group.get("name") or group.get("displayName")
+    if not isinstance(name, str) or "gemini" not in name.lower():
+        return False
+    return not _excluded(name)
+
+
+def is_session_bucket(bucket: dict) -> bool:
+    bucket_id = bucket.get("id") or bucket.get("bucketId")
+    if not isinstance(bucket_id, str):
+        return False
+    lowered = bucket_id.lower()
+    if lowered.startswith(EXCLUDED_BUCKET_PREFIXES) or _excluded(bucket_id, bucket.get("name")):
+        return False
+    if lowered == SESSION_BUCKET_ID:
+        return True
+    # Accept a renamed id only if it is clearly the Gemini 5-hour window.
+    return lowered.startswith("gemini") and bucket.get("window") == SESSION_WINDOW
+
+
+def extract_session(payload: dict) -> WindowUsage:
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        raise UsageError(CHANGED_MSG)
+    for group in groups:
+        if not isinstance(group, dict) or not is_gemini_group(group):
+            continue
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict) or not is_session_bucket(bucket):
+                continue
+            remaining = as_fraction(bucket.get("remaining_fraction", bucket.get("remainingFraction")))
+            if remaining is None:
+                raise UsageError(CHANGED_MSG)
+            resets = parse_time(bucket.get("reset_time", bucket.get("resetTime")))
+            return WindowUsage((1.0 - remaining) * 100.0, resets)
+    # Deliberately no fallback to any other group or window.
+    raise UsageError(NO_SESSION_MSG, SIGNED_OUT_RETRY_MS)
+
+
+def debug(message: str) -> None:
+    if os.environ.get("NEON_DEBUG") == "1":
+        print(f"neon-usage-widget: {message}", file=sys.stderr, flush=True)
+
+
+def classify_failure(text: str) -> UsageError:
+    debug("agy said: " + " ".join(text.split())[:500])
+    lowered = text.lower()
+    if any(word in lowered for word in ("429", "rate limit", "resource_exhausted", "resource exhausted", "too many requests")):
+        return UsageError(RATE_LIMITED_MSG, rate_limited=True)
+    if any(word in lowered for word in ("not logged in", "not signed in", "log in", "sign in", "unauthenticated", "login")):
+        return UsageError(NOT_SIGNED_IN_MSG, SIGNED_OUT_RETRY_MS)
+    if "no quota summary" in lowered:
+        return UsageError(NO_SESSION_MSG, SIGNED_OUT_RETRY_MS)
+    return UsageError(UNAVAILABLE_MSG)
+
+
+def clean_env() -> dict:
+    env = dict(os.environ)
+    # When launched from inside an agy session, don't attach to that session.
+    for key in list(env):
+        if key.startswith("ANTIGRAVITY_"):
+            del env[key]
+    return env
+
+
+def run_agy_usage() -> dict:
+    path = agy_path()
+    if path is None:
+        raise UsageError(NOT_INSTALLED_MSG, SIGNED_OUT_RETRY_MS)
+    args = [path, "-p", "/usage", "--output-format", "json", "--log-file", os.devnull]
+    try:
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=AGY_TIMEOUT_S,
+            cwd=os.path.expanduser("~"),
+            env=clean_env(),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise UsageError("agy timed out") from exc
+    except OSError as exc:
+        debug(f"can't run agy: {exc}")
+        raise UsageError(NOT_INSTALLED_MSG, SIGNED_OUT_RETRY_MS) from exc
+    out = proc.stdout[:MAX_OUTPUT + 1]
+    if len(out) > MAX_OUTPUT:
+        raise UsageError(CHANGED_MSG)
+    text = out.decode("utf-8", "replace")
+    start = text.find("{")
+    payload = None
+    if start != -1:
+        try:
+            payload = json.loads(text[start:])
+        except json.JSONDecodeError:
+            payload = None
+    if not isinstance(payload, dict):
+        raise classify_failure(text + "\n" + proc.stderr[:4096].decode("utf-8", "replace"))
+    status = payload.get("status")
+    if status != "SUCCESS":
+        detail = " ".join(
+            str(payload.get(key, "")) for key in ("status", "error", "message", "response")
+        )
+        raise classify_failure(detail)
+    return payload
+
+
+def format_percent(value: float) -> str:
+    rounded = round(float(value), 1)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return str(int(round(rounded)))
+    return f"{rounded:.1f}"
+
+
+def format_reset(when: datetime) -> str:
+    local = when.astimezone()
+    local = (local + timedelta(seconds=30)).replace(second=0, microsecond=0)
+    now = datetime.now(local.tzinfo)
+    if local - now <= timedelta(hours=18):
+        return local.strftime("%-I:%M%p").lower()
+    return f"{MONTHS[local.month - 1]} {local.day}"
+
+
+def format_session(window: WindowUsage) -> str:
+    shown = format_percent(window.percent)
+    if window.resets_at is None:
+        return f"Neon {shown}% — session not started"
+    return f"Neon {shown}% — session {format_reset(window.resets_at)}"
+
+
+def read_usage() -> Result:
+    try:
+        session = extract_session(run_agy_usage())
+    except UsageError as exc:
+        return Result(False, exc.message, None, exc.retry_ms, exc.rate_limited)
+    except Exception as exc:
+        debug(f"unexpected {type(exc).__name__}: {exc}")
+        return Result(False, UNAVAILABLE_MSG, None)
+    return Result(True, format_session(session), session)
+
+
+def bar_color(percent: float) -> str:
+    if percent >= 90:
+        return RED
+    if percent >= 70:
+        return AMBER
+    return GREEN
+
+
+def pick_family(root: tk.Misc) -> str:
+    families = set(tkfont.families(root))
+    for name in ("Nunito Sans", "Nunito", "DejaVu Sans", "Liberation Sans"):
+        if name in families:
+            return name
+    return tkfont.nametofont("TkDefaultFont").cget("family")
+
+
+def _load_x11():
+    libname = ctypes.util.find_library("X11")
+    if not libname:
+        return None
+    try:
+        x11 = ctypes.CDLL(libname)
+    except OSError:
+        return None
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    x11.XGetGeometry.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XGetGeometry.restype = ctypes.c_int
+    x11.XTranslateCoordinates.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    x11.XTranslateCoordinates.restype = ctypes.c_int
+    x11.XChangeProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int,
+    ]
+    x11.XQueryTree.restype = ctypes.c_int
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint),
+    ]
+    return x11
+
+
+def _x_property(x11, display, window: int, name: str, want_format: int):
+    atom = x11.XInternAtom(display, name.encode(), False)
+    actual_type = ctypes.c_ulong()
+    actual_format = ctypes.c_int()
+    count = ctypes.c_ulong()
+    leftover = ctypes.c_ulong()
+    raw = ctypes.c_void_p()
+    status = x11.XGetWindowProperty(
+        display, window, atom, 0, 256, False, 0,
+        ctypes.byref(actual_type), ctypes.byref(actual_format),
+        ctypes.byref(count), ctypes.byref(leftover), ctypes.byref(raw),
+    )
+    if status != 0 or not raw or count.value == 0 or actual_format.value != want_format:
+        if raw:
+            x11.XFree(raw)
+        return None
+    if want_format == 32:
+        data = ctypes.cast(raw, ctypes.POINTER(ctypes.c_ulong))
+        value = [int(data[index]) for index in range(count.value)]
+    else:
+        value = ctypes.string_at(raw, count.value).split(b"\x00", 1)[0]
+    x11.XFree(raw)
+    return value
+
+
+def _x_cardinals(x11, display, window: int, name: str):
+    return _x_property(x11, display, window, name, 32)
+
+
+def _x_text(x11, display, window: int, name: str) -> str | None:
+    raw = _x_property(x11, display, window, name, 8)
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        return raw.decode("latin-1", "replace")
+
+
+@contextlib.contextmanager
+def _x_display():
+    x11 = _load_x11()
+    if x11 is None:
+        yield None, None
+        return
+    display = x11.XOpenDisplay(None)
+    if not display:
+        yield None, None
+        return
+    try:
+        yield x11, display
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def bottom_taskbar(screen_w: int, screen_h: int):
+    with _x_display() as (x11, display):
+        if x11 is None:
+            return None
+        try:
+            root = x11.XDefaultRootWindow(display)
+            clients = _x_cardinals(x11, display, root, "_NET_CLIENT_LIST") or []
+            best = None
+            for window in clients:
+                strut = _x_cardinals(x11, display, window, "_NET_WM_STRUT_PARTIAL")
+                if not strut or len(strut) < 12 or strut[3] <= 0:
+                    continue
+                start_x, end_x = strut[10], strut[11]
+                if end_x < start_x:
+                    continue
+                rect = (start_x, screen_h - int(strut[3]), end_x - start_x + 1, int(strut[3]))
+                if rect[2] <= 0 or rect[1] < 0 or rect[1] > screen_h:
+                    continue
+                if best is None or rect[2] > best[2]:
+                    best = rect
+            if best is None or best[0] >= screen_w or best[1] >= screen_h:
+                return None
+            return best
+        except Exception:
+            return None
+
+
+def find_windows(titles: tuple[str, ...]) -> dict:
+    """Return {title: (x, y, width, height)} for mapped client windows."""
+    found: dict = {}
+    with _x_display() as (x11, display):
+        if x11 is None:
+            return found
+        try:
+            root = x11.XDefaultRootWindow(display)
+            clients = _x_cardinals(x11, display, root, "_NET_CLIENT_LIST") or []
+            for window in clients:
+                title = _x_text(x11, display, window, "_NET_WM_NAME")
+                if title not in titles:
+                    title = _x_text(x11, display, window, "WM_NAME")
+                if title not in titles or title in found:
+                    continue
+                root_ret = ctypes.c_ulong()
+                rx, ry = ctypes.c_int(), ctypes.c_int()
+                width, height = ctypes.c_uint(), ctypes.c_uint()
+                border, depth = ctypes.c_uint(), ctypes.c_uint()
+                if not x11.XGetGeometry(
+                    display, window, ctypes.byref(root_ret),
+                    ctypes.byref(rx), ctypes.byref(ry),
+                    ctypes.byref(width), ctypes.byref(height),
+                    ctypes.byref(border), ctypes.byref(depth),
+                ):
+                    continue
+                abs_x, abs_y = ctypes.c_int(), ctypes.c_int()
+                child = ctypes.c_ulong()
+                if not x11.XTranslateCoordinates(
+                    display, window, root, 0, 0,
+                    ctypes.byref(abs_x), ctypes.byref(abs_y), ctypes.byref(child),
+                ):
+                    continue
+                if width.value <= 0 or height.value <= 0:
+                    continue
+                found[title] = (int(abs_x.value), int(abs_y.value), int(width.value), int(height.value))
+        except Exception:
+            return found
+    return found
+
+
+def stack_position(width: int, height: int, screen_w: int, screen_h: int) -> tuple[int, int]:
+    """Top-left corner for this card: above Claude, else above Grok, else reserved."""
+    windows = find_windows((CLAUDE_TITLE, GROK_TITLE))
+    below = windows.get(CLAUDE_TITLE) or windows.get(GROK_TITLE)
+    if below:
+        bx, by, bw, _bh = below
+        return max(0, bx + bw - width), max(0, by - STACK_GAP - height)
+    stacked = GROK_RESERVE + STACK_GAP + CLAUDE_RESERVE + STACK_GAP
+    panel = bottom_taskbar(screen_w, screen_h)
+    if panel:
+        panel_x, panel_y, panel_w, _panel_h = panel
+        x = panel_x + panel_w - width - EDGE_GAP
+        y = panel_y - PANEL_GAP - stacked - height
+        x = min(max(x, panel_x), max(panel_x, panel_x + panel_w - width))
+        return max(0, x), max(0, y)
+    return max(0, screen_w - width - EDGE_GAP), max(0, screen_h - height - stacked - 12)
+
+
+def _x_change(x11, display, window: int, prop: str, prop_type: int, data, count: int) -> None:
+    atom = x11.XInternAtom(display, prop.encode(), False)
+    x11.XChangeProperty(
+        display, window, atom, prop_type, 32, 0,
+        ctypes.cast(data, ctypes.POINTER(ctypes.c_ubyte)), count,
+    )
+
+
+def pin_to_desktop(window_id: int) -> None:
+    with _x_display() as (x11, display):
+        if x11 is None:
+            return
+        try:
+            root = x11.XDefaultRootWindow(display)
+            targets = [int(window_id)]
+            parent = ctypes.c_ulong()
+            root_ret = ctypes.c_ulong()
+            children = ctypes.c_void_p()
+            count = ctypes.c_uint()
+            if x11.XQueryTree(
+                display, int(window_id),
+                ctypes.byref(root_ret), ctypes.byref(parent),
+                ctypes.byref(children), ctypes.byref(count),
+            ):
+                if children:
+                    x11.XFree(children)
+                parent_id = int(parent.value)
+                if parent_id and parent_id not in (int(root), int(window_id)):
+                    targets.append(parent_id)
+
+            class MotifHints(ctypes.Structure):
+                _fields_ = [
+                    ("flags", ctypes.c_ulong),
+                    ("functions", ctypes.c_ulong),
+                    ("decorations", ctypes.c_ulong),
+                    ("input_mode", ctypes.c_long),
+                    ("status", ctypes.c_ulong),
+                ]
+
+            hints = MotifHints(2, 0, 0, 0, 0)
+            states = (ctypes.c_ulong * 4)(*(
+                x11.XInternAtom(display, name.encode(), False)
+                for name in (
+                    "_NET_WM_STATE_BELOW",
+                    "_NET_WM_STATE_SKIP_TASKBAR",
+                    "_NET_WM_STATE_SKIP_PAGER",
+                    "_NET_WM_STATE_STICKY",
+                )
+            ))
+            normal = (ctypes.c_ulong * 1)(x11.XInternAtom(display, b"_NET_WM_WINDOW_TYPE_NORMAL", False))
+            xa_atom = 4
+            motif = x11.XInternAtom(display, b"_MOTIF_WM_HINTS", False)
+            for target in targets:
+                _x_change(x11, display, target, "_MOTIF_WM_HINTS", motif, ctypes.byref(hints), 5)
+                _x_change(x11, display, target, "_NET_WM_STATE", xa_atom, states, 4)
+                _x_change(x11, display, target, "_NET_WM_WINDOW_TYPE", xa_atom, normal, 1)
+            x11.XFlush(display)
+        except Exception:
+            return
+
+
+def draw_bar(canvas: tk.Canvas, percent: float | None) -> None:
+    width = canvas.winfo_width()
+    height = canvas.winfo_height()
+    if width < height * 2 or height < 2:
+        return
+    canvas.delete("all")
+    mid = height / 2
+    canvas.create_line(mid, mid, width - mid, mid, width=height, fill=TRACK, capstyle="round")
+    if percent is None:
+        return
+    fraction = max(0.0, min(percent, 100.0)) / 100.0
+    end = mid + (width - height) * fraction
+    if fraction > 0:
+        canvas.create_line(mid, mid, end, mid, width=height, fill=bar_color(percent), capstyle="round")
+
+
+class Row:
+    """The session window: name and percent left, reset time right, bar below."""
+
+    def __init__(self, parent: tk.Misc, name: str, fonts: dict) -> None:
+        self.percent: float | None = None
+        self.frame = tk.Frame(parent, bg=BG)
+        head = tk.Frame(self.frame, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text=name, bg=BG, fg=FG_DIM, font=fonts["row"]).pack(side="left")
+        self.pct = tk.Label(head, text="…", bg=BG, fg=FG, font=fonts["pct"])
+        self.pct.pack(side="left", padx=(6, 0))
+        self.reset = tk.Label(head, text="", bg=BG, fg=FG_MUTED, font=fonts["small"])
+        self.reset.pack(side="right")
+        self.bar = tk.Canvas(self.frame, height=BAR_H, bg=BG, highlightthickness=0, bd=0)
+        self.bar.pack(fill="x", pady=(3, 0))
+        self.bar.bind("<Configure>", lambda _event: self.draw())
+
+    def set(self, window: WindowUsage) -> None:
+        self.percent = window.percent
+        self.pct.configure(text=f"{format_percent(window.percent)}%", fg=bar_color(window.percent))
+        if window.resets_at is None:
+            self.reset.configure(text="not started")
+        else:
+            self.reset.configure(text=f"resets {format_reset(window.resets_at)}")
+        self.draw()
+
+    def draw(self) -> None:
+        draw_bar(self.bar, self.percent)
+
+
+class UsageWidget(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__(className="neon-usage-widget")
+        self.title(WINDOW_TITLE)
+        self.configure(bg=BORDER)
+        self.resizable(False, False)
+        with contextlib.suppress(tk.TclError):
+            self.attributes("-alpha", ALPHA)
+
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._alive = True
+        self._timer: str | None = None
+        self._backoff_ms = 0
+        self._has_data = False
+
+        family = pick_family(self)
+        fonts = {
+            "title": tkfont.Font(family=family, size=9, weight="bold"),
+            "row": tkfont.Font(family=family, size=10),
+            "pct": tkfont.Font(family=family, size=10, weight="bold"),
+            "small": tkfont.Font(family=family, size=9),
+        }
+
+        outer = tk.Frame(self, bg=BORDER, padx=1, pady=1)
+        outer.pack(fill="both", expand=True)
+        self.inner = tk.Frame(outer, bg=BG, padx=PAD_X, pady=PAD_Y)
+        self.inner.pack(fill="both", expand=True)
+
+        head = tk.Frame(self.inner, bg=BG)
+        head.pack(fill="x", pady=(0, 4))
+        tk.Label(head, text="●", bg=BG, fg=ACCENT, font=fonts["small"]).pack(side="left")
+        tk.Label(head, text="NEON", bg=BG, fg=FG, font=fonts["title"]).pack(side="left", padx=(4, 0))
+        self.updated = tk.Label(head, text="", bg=BG, fg=FG_MUTED, font=fonts["small"])
+        self.updated.pack(side="right")
+
+        self.error = tk.Label(
+            self.inner, text="", bg=BG, fg=ERROR_FG, font=fonts["row"], anchor="w", justify="left",
+            wraplength=CARD_W - PAD_X * 2 - 2,
+        )
+        self.session = Row(self.inner, "Session", fonts)
+        self._show(session=True)
+        self._sync_place()
+        pin_to_desktop(self.winfo_id())
+
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+
+        self.refresh_now()
+        self._arm_timer()
+        self.after(150, self._poll)
+        self.after(400, lambda: pin_to_desktop(self.winfo_id()))
+        self.after(800, self._sync_place)
+        self.after(PLACE_MS, self._place_tick)
+
+    def _show(self, session: bool, error: bool = False) -> None:
+        for widget in (self.error, self.session.frame):
+            widget.pack_forget()
+        if error:
+            self.error.pack(fill="x")
+        if session:
+            self.session.frame.pack(fill="x", pady=(4, 0) if error else (0, 0))
+
+    def _sync_place(self) -> None:
+        if not self._alive:
+            return
+        self.update_idletasks()
+        height = self.winfo_reqheight()
+        x, y = stack_position(CARD_W, height, self.winfo_screenwidth(), self.winfo_screenheight())
+        self.geometry(f"{CARD_W}x{height}+{x}+{y}")
+
+    def _arm_timer(self, delay_ms: int = REFRESH_MS) -> None:
+        if not self._alive:
+            return
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+            self._timer = None
+        self._timer = self.after(delay_ms, self._on_timer)
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        self.refresh_now()
+        self._arm_timer()
+
+    def _place_tick(self) -> None:
+        if not self._alive:
+            return
+        self._sync_place()
+        self.after(PLACE_MS, self._place_tick)
+
+    def refresh_now(self) -> None:
+        if not self._alive or not self._lock.acquire(blocking=False):
+            return
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def _worker(self) -> None:
+        try:
+            self._queue.put(read_usage())
+        finally:
+            self._lock.release()
+
+    def _poll(self) -> None:
+        if not self._alive:
+            return
+        latest = None
+        try:
+            while True:
+                latest = self._queue.get_nowait()
+        except queue.Empty:
+            pass
+        if latest is not None:
+            self.apply(latest)
+        self.after(200, self._poll)
+
+    def apply(self, result: Result) -> None:
+        if not result.ok:
+            text = result.text if isinstance(result.text, str) and result.text else UNAVAILABLE_MSG
+            if result.rate_limited:
+                self._backoff_ms = min(BACKOFF_MAX_MS, max(BACKOFF_START_MS, self._backoff_ms * 2))
+                delay = self._backoff_ms
+            else:
+                self._backoff_ms = 0
+                delay = result.retry_ms or RETRY_MS
+            self.error.configure(text=text)
+            self.updated.configure(text="retrying")
+            # A meter is only ever drawn from real Gemini session data. A
+            # rate-limited refresh keeps the last real reading visible.
+            keep = self._has_data and result.rate_limited
+            self._show(session=keep, error=True)
+            self._sync_place()
+            self._arm_timer(delay)
+            return
+        self._backoff_ms = 0
+        self._has_data = True
+        self.session.set(result.session)
+        self.updated.configure(text=datetime.now().strftime("%-I:%M%p").lower())
+        self._show(session=True)
+        self._sync_place()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--once"]:
+        result = read_usage()
+        print(result.text)
+        return 0 if result.ok else 1
+    if args:
+        print("usage: neon-usage-widget [--once]", file=sys.stderr)
+        return 2
+    os.makedirs(os.path.expanduser("~/.cache"), mode=0o700, exist_ok=True)
+    lock_path = os.path.expanduser("~/.cache/neon-usage-widget.lock")
+    lock_file = open(lock_path, "a", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("neon-usage-widget is already running", file=sys.stderr)
+        return 0
+    try:
+        widget = UsageWidget()
+    except tk.TclError as exc:
+        print(f"can't open a window: {exc}", file=sys.stderr)
+        return 1
+    widget.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

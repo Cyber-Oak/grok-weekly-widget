@@ -1,11 +1,12 @@
 # grok-weekly-widget
 
 A tiny Conky-style desktop widget that shows your Grok weekly usage, with
-an optional companion card for Claude Code usage stacked right above it:
-no title bar, pinned above the taskbar, under everything else.
+optional companion cards for Claude Code usage and Antigravity's Gemini
+(Neon) session usage stacked right above it: no title bar, pinned above
+the taskbar, under everything else.
 
 <!-- Add a screenshot: save it as screenshot.png in the repo root and uncomment the line below -->
-<!-- ![Grok and Claude usage widgets](screenshot.png) -->
+<!-- ![Grok, Claude and Neon usage widgets](screenshot.png) -->
 
 ## What it does
 
@@ -18,6 +19,11 @@ no title bar, pinned above the taskbar, under everything else.
   and the 7-day window, each with its own bar and reset time. It finds the
   Grok window and sits directly above it, same width and right edge, so
   the two read as one column.
+- **Neon usage (new):** `neon-usage-widget` shows the Antigravity CLI's
+  Gemini **5-hour session** quota (the bucket shared by Gemini 4 Neon and
+  the other Gemini models), with a bar and reset time. It asks `agy`
+  itself, via its read-only `/usage` command, and stacks directly above
+  the Claude card (or above the Grok card if Claude isn't running).
 - Refreshes every 10 minutes; retries quickly on failure (and backs off
   on rate limits)
 - `--once` prints the usage text and exits (handy for scripts)
@@ -26,7 +32,8 @@ no title bar, pinned above the taskbar, under everything else.
 
 The slim Grok card and the Claude card share one design: a dark,
 slightly translucent card with a hairline border, a small colored dot and
-all-caps title (blue for Grok, orange for Claude), a "last updated" time
+all-caps title (blue for Grok, orange for Claude, violet for Neon), a
+"last updated" time
 in the corner, and thin rounded bars. Errors show inline in a soft red
 in place of the bars. Nunito Sans is used if installed, otherwise
 DejaVu Sans or your default font.
@@ -38,9 +45,10 @@ DejaVu Sans or your default font.
 | `grok-weekly-widget` | Full version. KDE/KWin aware: pins itself via KWin scripting, positions above the taskbar using EWMH struts, and auto-refreshes an expired OIDC token. |
 | `grok-weekly-widget-pi` | Slim version, with the new look. Generic EWMH window hints, no KWin scripting. Auto-refreshes an expired token under the same lock the Grok CLI uses. Tested on Raspberry Pi OS. |
 | `claude-usage-widget` | Claude Code usage card. Same generic EWMH approach and look as the slim version; stacks above whichever Grok widget is running (or reserves its spot if none is). |
+| `neon-usage-widget` | Antigravity Gemini (Neon) 5-hour session card. Same look and EWMH approach; stacks above the Claude card, else above the Grok card, else reserves both their spots. |
 
 Pick the Grok variant that matches your setup, and add the Claude card if
-you use Claude Code. All are single Python files with no dependencies
+you use Claude Code and the Neon card if you use the Antigravity CLI. All are single Python files with no dependencies
 beyond the standard library and Tkinter.
 
 ## Requirements
@@ -50,6 +58,10 @@ beyond the standard library and Tkinter.
 - Grok CLI installed and signed in (`grok` login)
 - For the Claude card: Claude Code installed and signed in with a
   Claude.ai account (`claude` login)
+- For the Neon card: the Antigravity CLI (`agy`) installed and signed in
+  with a Google account that has Antigravity quota. The widget looks for
+  `agy` on `PATH`, then in `~/.local/bin`; set `NEON_AGY_BIN` to point
+  elsewhere.
 - X11 or XWayland. The full variant targets KDE/KWin; the slim variant
   and the Claude card work on any EWMH-compliant window manager.
 
@@ -72,8 +84,22 @@ chmod +x ~/.local/bin/claude-usage-widget
 cp claude-usage-widget.desktop ~/.config/autostart/
 ```
 
+For the Neon card:
+
+```sh
+cp neon-usage-widget ~/.local/bin/
+chmod +x ~/.local/bin/neon-usage-widget
+cp neon-usage-widget.desktop ~/.config/autostart/
+```
+
+Check it first with `neon-usage-widget --once`, which should print
+something like `Neon 5.6% — session 7:40pm`. Set `NEON_DEBUG=1` to see
+why a refresh failed.
+
 Log out and back in, or just run `grok-weekly-widget` (and
-`claude-usage-widget`) to try it now. On KDE, the optional
+`claude-usage-widget` / `neon-usage-widget`) to try it now. The Neon
+entry waits a few seconds longer at login so the Claude card is placed
+first; every card re-checks its position every 15 seconds anyway. On KDE, the optional
 [KWin window rule](kwin-window-rule.md) makes KWin enforce the widget
 behavior persistently.
 
@@ -82,6 +108,13 @@ behavior persistently.
 - Your tokens never leave their login files (`~/.grok/auth.json`,
   `~/.claude/.credentials.json`, both mode `0600`). The widgets read
   them at runtime and never log or print them.
+- The Neon card never touches Antigravity's login at all: it runs
+  `agy -p /usage --output-format json --log-file /dev/null` (no shell,
+  fixed arguments, no stdin) and parses the JSON. `agy` loads and
+  refreshes its own keyring session. `/usage` is a read-only command and
+  doesn't call a model, so checking costs no quota. `ANTIGRAVITY_*`
+  variables are stripped from its environment so it never attaches to a
+  running `agy` session.
 - HTTP redirects are refused outright, so a bearer token can't leak to
   a redirected host.
 - Token refreshes are done under the same lock the matching CLI uses (so
@@ -89,7 +122,8 @@ behavior persistently.
   atomically with `0600` permissions.
 - The only network destinations are Grok's own API and auth endpoints,
   and Anthropic's (`api.anthropic.com`, `platform.claude.com`) for the
-  Claude card.
+  Claude card. The Neon card makes no network requests itself; `agy`
+  talks to Google as it normally does.
 
 ## Caveat
 
@@ -99,6 +133,21 @@ undocumented usage endpoint Claude Code's `/usage` view calls
 (`api.anthropic.com/api/oauth/usage`). If either changes, that widget
 breaks until updated. Neither costs any usage itself — it's just a
 handful of HTTPS requests.
+
+The Neon card relies on the JSON shape of `agy -p /usage`, which is a
+documented print-mode feature but not a stable API. It shows **only**
+the Gemini group's 5-hour bucket (`gemini-5h`):
+
+- The "Claude and GPT models" group is always ignored, even if it's the
+  only group reported. Its buckets read 100% when unused, which would
+  look like a real meter, so the card never falls back to it.
+- Weekly buckets are never shown on this card.
+- If the Gemini 5-hour bucket is missing, the card says so inline
+  instead of drawing a bar. It never draws a meter from anything else.
+
+The 5-hour window is shared by all Gemini models in Antigravity, not just
+Neon. Each refresh starts a short-lived `agy` process (about 2 seconds).
+A window that hasn't started shows "not started".
 
 ## License
 
