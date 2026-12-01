@@ -31,7 +31,9 @@ import fcntl
 import json
 import os
 import queue
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -46,6 +48,7 @@ EXCLUDED_WORDS = ("claude", "gpt", "anthropic", "openai")
 EXCLUDED_BUCKET_PREFIXES = ("3p",)
 
 NOT_INSTALLED_MSG = "agy not found, install Antigravity CLI"
+BAD_OVERRIDE_MSG = "NEON_AGY_BIN is not an executable file"
 NOT_SIGNED_IN_MSG = "not signed in, run agy"
 CHANGED_MSG = "usage data changed"
 NO_SESSION_MSG = "Gemini session quota not reported by agy"
@@ -54,12 +57,16 @@ RATE_LIMITED_MSG = "rate limited, backing off"
 
 REFRESH_MS = 10 * 60 * 1000
 RETRY_MS = 60 * 1000
-SIGNED_OUT_RETRY_MS = 5 * 60 * 1000
+# For states a quick retry won't fix: signed out, agy missing or
+# misconfigured, or agy not reporting the Gemini session bucket.
+SLOW_RETRY_MS = 5 * 60 * 1000
 BACKOFF_START_MS = 2 * 60 * 1000
 BACKOFF_MAX_MS = 30 * 60 * 1000
 PLACE_MS = 15 * 1000
 AGY_TIMEOUT_S = 45
 MAX_OUTPUT = 1_000_000
+# How many '{' positions to try when agy's JSON is wrapped in other text.
+MAX_JSON_CANDIDATES = 64
 
 # Card geometry is shared with grok-weekly-widget and claude-usage-widget so
 # the three stack as one column: same width and right edge.
@@ -126,18 +133,24 @@ class Result:
         self.rate_limited = rate_limited
 
 
-def agy_path() -> str | None:
+def _executable(path: str | None) -> bool:
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def agy_path() -> str:
     override = os.environ.get("NEON_AGY_BIN")
-    candidates = [os.path.expanduser(override)] if override else []
-    found = shutil.which("agy")
-    if found:
-        candidates.append(found)
+    if override:
+        # An explicit override is honored as-is, never silently replaced
+        # by whatever agy happens to be on PATH.
+        path = os.path.expanduser(override)
+        if not _executable(path):
+            raise UsageError(BAD_OVERRIDE_MSG, SLOW_RETRY_MS)
+        return path
     # Autostart sessions often lack ~/.local/bin on PATH.
-    candidates.append(os.path.expanduser("~/.local/bin/agy"))
-    for path in candidates:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+    for path in (shutil.which("agy"), os.path.expanduser("~/.local/bin/agy")):
+        if _executable(path):
             return path
-    return None
+    raise UsageError(NOT_INSTALLED_MSG, SLOW_RETRY_MS)
 
 
 def parse_time(value: object) -> datetime | None:
@@ -196,10 +209,23 @@ def is_session_bucket(bucket: dict) -> bool:
     lowered = bucket_id.lower()
     if lowered.startswith(EXCLUDED_BUCKET_PREFIXES) or _excluded(bucket_id, bucket.get("name")):
         return False
+    window = bucket.get("window")
+    if window is not None and (not isinstance(window, str) or window.strip().lower() != SESSION_WINDOW):
+        # An explicit window that isn't 5h (e.g. weekly) is never the session.
+        return False
     if lowered == SESSION_BUCKET_ID:
         return True
     # Accept a renamed id only if it is clearly the Gemini 5-hour window.
-    return lowered.startswith("gemini") and bucket.get("window") == SESSION_WINDOW
+    return lowered.startswith("gemini") and window is not None
+
+
+def first_present(mapping: dict, *keys: str) -> object:
+    """First value that is present and not None (0 and 0.0 count as present)."""
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None:
+            return value
+    return None
 
 
 def extract_session(payload: dict) -> WindowUsage:
@@ -217,13 +243,13 @@ def extract_session(payload: dict) -> WindowUsage:
         for bucket in buckets:
             if not isinstance(bucket, dict) or not is_session_bucket(bucket):
                 continue
-            remaining = as_fraction(bucket.get("remaining_fraction", bucket.get("remainingFraction")))
+            remaining = as_fraction(first_present(bucket, "remaining_fraction", "remainingFraction"))
             if remaining is None:
                 raise UsageError(CHANGED_MSG)
-            resets = parse_time(bucket.get("reset_time", bucket.get("resetTime")))
+            resets = parse_time(first_present(bucket, "reset_time", "resetTime"))
             return WindowUsage((1.0 - remaining) * 100.0, resets)
     # Deliberately no fallback to any other group or window.
-    raise UsageError(NO_SESSION_MSG, SIGNED_OUT_RETRY_MS)
+    raise UsageError(NO_SESSION_MSG, SLOW_RETRY_MS)
 
 
 def debug(message: str) -> None:
@@ -231,15 +257,28 @@ def debug(message: str) -> None:
         print(f"neon-usage-widget: {message}", file=sys.stderr, flush=True)
 
 
+RATE_LIMIT_PHRASES = ("rate limit", "resource_exhausted", "resource exhausted", "too many requests")
+# A bare "429" also matches ports, PIDs and timestamps; require HTTP/status context.
+HTTP_429 = re.compile(r"""\b(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_]*code)?|code|error)[\s:=/"']*429\b""")
+# Specific signed-out phrases only. Bare "login" or "sign in" also turn up in
+# transient errors (a login URL, a failed token refresh) that a 60 s retry fixes.
+SIGNED_OUT_PHRASES = (
+    "not logged in", "not signed in", "not authenticated", "unauthenticated",
+    "logged out", "signed out", "please log in", "please sign in",
+    "please login", "login required", "sign-in required", "sign in required",
+    "authentication required", "no credentials",
+)
+
+
 def classify_failure(text: str) -> UsageError:
     debug("agy said: " + " ".join(text.split())[:500])
     lowered = text.lower()
-    if any(word in lowered for word in ("429", "rate limit", "resource_exhausted", "resource exhausted", "too many requests")):
+    if any(phrase in lowered for phrase in RATE_LIMIT_PHRASES) or HTTP_429.search(lowered):
         return UsageError(RATE_LIMITED_MSG, rate_limited=True)
-    if any(word in lowered for word in ("not logged in", "not signed in", "log in", "sign in", "unauthenticated", "login")):
-        return UsageError(NOT_SIGNED_IN_MSG, SIGNED_OUT_RETRY_MS)
+    if any(phrase in lowered for phrase in SIGNED_OUT_PHRASES):
+        return UsageError(NOT_SIGNED_IN_MSG, SLOW_RETRY_MS)
     if "no quota summary" in lowered:
-        return UsageError(NO_SESSION_MSG, SIGNED_OUT_RETRY_MS)
+        return UsageError(NO_SESSION_MSG, SLOW_RETRY_MS)
     return UsageError(UNAVAILABLE_MSG)
 
 
@@ -252,39 +291,78 @@ def clean_env() -> dict:
     return env
 
 
+def parse_payload(text: str) -> dict | None:
+    """The JSON object agy printed, tolerating text before or after it."""
+    with contextlib.suppress(ValueError):
+        payload = json.loads(text)
+        if isinstance(payload, dict):
+            return payload
+    decoder = json.JSONDecoder()
+    fallback = None
+    start = text.find("{")
+    tries = 0
+    while start != -1 and tries < MAX_JSON_CANDIDATES:
+        tries += 1
+        try:
+            payload, end = decoder.raw_decode(text, start)
+        except ValueError:
+            start = text.find("{", start + 1)
+            continue
+        if isinstance(payload, dict):
+            if "status" in payload or "command" in payload:
+                return payload
+            if fallback is None:
+                fallback = payload
+        # Skip past the whole object, not into its nested members.
+        start = text.find("{", end)
+    return fallback
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def run_agy_usage() -> dict:
     path = agy_path()
-    if path is None:
-        raise UsageError(NOT_INSTALLED_MSG, SIGNED_OUT_RETRY_MS)
     args = [path, "-p", "/usage", "--output-format", "json", "--log-file", os.devnull]
     try:
-        proc = subprocess.run(
+        # A new session puts agy and anything it spawns in one process group,
+        # so a timeout can kill all of them instead of leaving strays behind.
+        proc = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=AGY_TIMEOUT_S,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=os.path.expanduser("~"),
             env=clean_env(),
-            check=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise UsageError("agy timed out") from exc
+    except FileNotFoundError as exc:
+        debug(f"can't run agy: {exc}")
+        raise UsageError(NOT_INSTALLED_MSG, SLOW_RETRY_MS) from exc
     except OSError as exc:
         debug(f"can't run agy: {exc}")
-        raise UsageError(NOT_INSTALLED_MSG, SIGNED_OUT_RETRY_MS) from exc
-    out = proc.stdout[:MAX_OUTPUT + 1]
+        raise UsageError(UNAVAILABLE_MSG) from exc
+    with proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=AGY_TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            _kill_group(proc)
+            # Reap agy and drain the pipes; with the group dead they close.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=5)
+            raise UsageError("agy timed out") from exc
+        except BaseException:
+            _kill_group(proc)
+            raise
+    out = stdout[:MAX_OUTPUT + 1]
     if len(out) > MAX_OUTPUT:
         raise UsageError(CHANGED_MSG)
     text = out.decode("utf-8", "replace")
-    start = text.find("{")
-    payload = None
-    if start != -1:
-        try:
-            payload = json.loads(text[start:])
-        except json.JSONDecodeError:
-            payload = None
-    if not isinstance(payload, dict):
-        raise classify_failure(text + "\n" + proc.stderr[:4096].decode("utf-8", "replace"))
+    payload = parse_payload(text)
+    if payload is None:
+        raise classify_failure(text + "\n" + stderr[:4096].decode("utf-8", "replace"))
     status = payload.get("status")
     if status != "SUCCESS":
         detail = " ".join(
@@ -403,7 +481,7 @@ def _x_property(x11, display, window: int, name: str, want_format: int):
     leftover = ctypes.c_ulong()
     raw = ctypes.c_void_p()
     status = x11.XGetWindowProperty(
-        display, window, atom, 0, 256, False, 0,
+        display, window, atom, 0, 1024, False, 0,
         ctypes.byref(actual_type), ctypes.byref(actual_format),
         ctypes.byref(count), ctypes.byref(leftover), ctypes.byref(raw),
     )
@@ -658,6 +736,7 @@ class UsageWidget(tk.Tk):
         self._timer: str | None = None
         self._backoff_ms = 0
         self._has_data = False
+        self._updated_at = ""
 
         family = pick_family(self)
         fonts = {
@@ -684,7 +763,9 @@ class UsageWidget(tk.Tk):
             wraplength=CARD_W - PAD_X * 2 - 2,
         )
         self.session = Row(self.inner, "Session", fonts)
-        self._show(session=True)
+        # No meter chrome until the first real Gemini session sample arrives.
+        self.error.configure(text="loading…", fg=FG_MUTED)
+        self._show(session=False, error=True)
         self._sync_place()
         pin_to_desktop(self.winfo_id())
 
@@ -765,11 +846,12 @@ class UsageWidget(tk.Tk):
             else:
                 self._backoff_ms = 0
                 delay = result.retry_ms or RETRY_MS
-            self.error.configure(text=text)
-            self.updated.configure(text="retrying")
             # A meter is only ever drawn from real Gemini session data. A
-            # rate-limited refresh keeps the last real reading visible.
+            # rate-limited refresh keeps the last real reading visible, and
+            # keeps the time it was taken so it's clearly an older sample.
             keep = self._has_data and result.rate_limited
+            self.error.configure(text=text, fg=ERROR_FG)
+            self.updated.configure(text=f"{self._updated_at} · retrying" if keep else "retrying")
             self._show(session=keep, error=True)
             self._sync_place()
             self._arm_timer(delay)
@@ -777,7 +859,8 @@ class UsageWidget(tk.Tk):
         self._backoff_ms = 0
         self._has_data = True
         self.session.set(result.session)
-        self.updated.configure(text=datetime.now().strftime("%-I:%M%p").lower())
+        self._updated_at = datetime.now().strftime("%-I:%M%p").lower()
+        self.updated.configure(text=self._updated_at)
         self._show(session=True)
         self._sync_place()
 

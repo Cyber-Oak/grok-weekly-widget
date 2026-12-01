@@ -33,3 +33,23 @@ Shared log for Claude sessions on **infinity** (desktop) and **forge** (ThinkPad
 **Tests:** `py_compile` OK; `--once` prints live data (e.g. `Neon 5.6% — session 7:40pm`); synthetic payloads confirm Claude/GPT-only, weekly-only and malformed data never produce a meter; brief on-screen run placed the card directly above the Claude card. One early GUI refresh returned "usage unavailable" once and then succeeded on every later run; `NEON_DEBUG=1` prints the reason to stderr if it recurs.
 
 **Loose ends / next steps:** Not installed yet (no copy to `~/.local/bin` or autostart). Merge `neon-tracker` into `main` after review. The `/usage` JSON shape is a CLI feature, not a stable API.
+
+---
+
+## 2026-12-01 07:37 EST — Raspberry Pi
+
+**What I did:** Review fix pass on `neon-usage-widget` (branch `neon-tracker`), from two independent reviews (no critical/high findings).
+
+- `agy` output parsing: tries plain `json.loads`, then `raw_decode` over up to 64 `{` positions, preferring an object with `status`/`command`. Survives text or stray `{` before or after the JSON.
+- Failure classification: signed-out now needs a specific phrase ("not logged in", "unauthenticated", "login required", ...); a login URL or failed refresh stays a 60 s retry. `429` only counts with HTTP/status/code context, not as a port, PID or timestamp.
+- `agy` runs in its own session/process group; on timeout the whole group is killed and pipes are drained. `FileNotFoundError` means not installed; other `OSError`s show "usage unavailable".
+- `NEON_AGY_BIN`, if set, is used as-is (no silent `PATH` fallback); a bad value shows "NEON_AGY_BIN is not an executable file".
+- `null` snake_case keys no longer hide camelCase values (`0.0` still valid). `gemini-5h` is rejected if it carries an explicit non-5h `window`.
+- Card shows "loading…" (no meter chrome) until the first real sample. A rate-limited refresh keeps the last reading and its time ("7:37am · retrying").
+- `SIGNED_OUT_RETRY_MS` renamed `SLOW_RETRY_MS`. `_NET_CLIENT_LIST` read limit 256 → 1024.
+- `.desktop` `Exec` now XDG-valid: `sh -c "sleep 8; exec ~/.local/bin/neon-usage-widget"`. Passes `desktop-file-validate` and launches via `gio launch`. `claude-usage-widget.desktop` still uses the single-quote form (fails validation, works here); not touched.
+- README: "The look" and EWMH requirement lines now include the Neon card; documents `NEON_AGY_BIN` behavior.
+
+**Tests:** `py_compile` OK; 44 synthetic checks pass (wrapped JSON, prefix `{`, login-URL text, port/PID/timestamp 429, null+camelCase, weekly-window `gemini-5h`, 3p never used, bad override, process-group kill on timeout); live `--once` prints `Neon 1.1% — session 12:35pm`; on-screen run shows loading then data, 6 px above the Claude card both times.
+
+**Loose ends / next steps:** Autostart with the new `Exec` not yet tested through a real login (lxsession); still not installed to `~/.local/bin`. Consider giving `claude-usage-widget.desktop` the same XDG-valid `Exec`.

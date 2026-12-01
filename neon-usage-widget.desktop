@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Neon usage
 Type=Application
-Exec=sh -c 'sleep 8; exec "$HOME/.local/bin/neon-usage-widget"'
+Exec=sh -c "sleep 8; exec ~/.local/bin/neon-usage-widget"
 Terminal=false
 Comment=Antigravity Gemini (Neon) 5-hour usage widget, sits just above the Claude usage widget.
 Categories=Utility;

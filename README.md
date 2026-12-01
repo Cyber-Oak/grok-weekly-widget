@@ -30,11 +30,10 @@ the taskbar, under everything else.
 
 ## The look
 
-The slim Grok card and the Claude card share one design: a dark,
-slightly translucent card with a hairline border, a small colored dot and
-all-caps title (blue for Grok, orange for Claude, violet for Neon), a
-"last updated" time
-in the corner, and thin rounded bars. Errors show inline in a soft red
+The slim Grok card, the Claude card and the Neon card share one design: a
+dark, slightly translucent card with a hairline border, a small colored dot
+and all-caps title (blue for Grok, orange for Claude, violet for Neon), a
+"last updated" time in the corner, and thin rounded bars. Errors show inline in a soft red
 in place of the bars. Nunito Sans is used if installed, otherwise
 DejaVu Sans or your default font.
 
@@ -61,9 +60,11 @@ beyond the standard library and Tkinter.
 - For the Neon card: the Antigravity CLI (`agy`) installed and signed in
   with a Google account that has Antigravity quota. The widget looks for
   `agy` on `PATH`, then in `~/.local/bin`; set `NEON_AGY_BIN` to point
-  elsewhere.
-- X11 or XWayland. The full variant targets KDE/KWin; the slim variant
-  and the Claude card work on any EWMH-compliant window manager.
+  elsewhere (if set, it is used as-is, with no fallback, and a bad path
+  is reported on the card).
+- X11 or XWayland. The full variant targets KDE/KWin; the slim variant,
+  the Claude card and the Neon card work on any EWMH-compliant window
+  manager.
 
 ## Install
 
