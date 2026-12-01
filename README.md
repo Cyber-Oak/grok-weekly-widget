@@ -2,7 +2,7 @@
 
 A tiny Conky-style desktop widget that shows your Grok weekly usage, with
 optional companion cards for Claude Code usage and Antigravity's Gemini
-(Neon) session usage stacked right above it: no title bar, pinned above
+(Neon) session and weekly usage stacked right above it: no title bar, pinned above
 the taskbar, under everything else.
 
 <!-- Add a screenshot: save it as screenshot.png in the repo root and uncomment the line below -->
@@ -21,7 +21,8 @@ the taskbar, under everything else.
   the two read as one column.
 - **Neon usage (new):** `neon-usage-widget` shows the Antigravity CLI's
   Gemini **5-hour session** quota (the bucket shared by Gemini 4 Neon and
-  the other Gemini models), with a bar and reset time. It asks `agy`
+  the other Gemini models) and, below it, the Gemini **weekly** quota,
+  each with its own bar and reset time. It asks `agy`
   itself, via its read-only `/usage` command, and stacks directly above
   the Claude card (or above the Grok card if Claude isn't running).
 - Refreshes every 10 minutes; retries quickly on failure (and backs off
@@ -44,7 +45,7 @@ DejaVu Sans or your default font.
 | `grok-weekly-widget` | Full version. KDE/KWin aware: pins itself via KWin scripting, positions above the taskbar using EWMH struts, and auto-refreshes an expired OIDC token. |
 | `grok-weekly-widget-pi` | Slim version, with the new look. Generic EWMH window hints, no KWin scripting. Auto-refreshes an expired token under the same lock the Grok CLI uses. Tested on Raspberry Pi OS. |
 | `claude-usage-widget` | Claude Code usage card. Same generic EWMH approach and look as the slim version; stacks above whichever Grok widget is running (or reserves its spot if none is). |
-| `neon-usage-widget` | Antigravity Gemini (Neon) 5-hour session card. Same look and EWMH approach; stacks above the Claude card, else above the Grok card, else reserves both their spots. |
+| `neon-usage-widget` | Antigravity Gemini (Neon) session + weekly card. Same look and EWMH approach; stacks above the Claude card, else above the Grok card, else reserves both their spots. |
 
 Pick the Grok variant that matches your setup, and add the Claude card if
 you use Claude Code and the Neon card if you use the Antigravity CLI. All are single Python files with no dependencies
@@ -94,8 +95,12 @@ cp neon-usage-widget.desktop ~/.config/autostart/
 ```
 
 Check it first with `neon-usage-widget --once`, which should print
-something like `Neon 5.6% — session 7:40pm`. Set `NEON_DEBUG=1` to see
-why a refresh failed.
+something like `Neon 14% — session 12:35pm | weekly 4.2% — Dec 8` (just
+`Neon 14% — session 12:35pm` when `agy` reports no weekly bucket). Set
+`NEON_DEBUG=1` to see why a refresh failed.
+
+To run the unit tests (stdlib only, no display needed):
+`python3 -B -m unittest -v test_neon_usage_widget`.
 
 Log out and back in, or just run `grok-weekly-widget` (and
 `claude-usage-widget` / `neon-usage-widget`) to try it now. The Neon
@@ -137,16 +142,23 @@ handful of HTTPS requests.
 
 The Neon card relies on the JSON shape of `agy -p /usage`, which is a
 documented print-mode feature but not a stable API. It shows **only**
-the Gemini group's 5-hour bucket (`gemini-5h`):
+the Gemini group's 5-hour bucket (`gemini-5h`, the Session row) and the
+Gemini group's weekly bucket (`gemini-weekly`, the Weekly row):
 
-- The "Claude and GPT models" group is always ignored, even if it's the
-  only group reported. Its buckets read 100% when unused, which would
-  look like a real meter, so the card never falls back to it.
-- Weekly buckets are never shown on this card.
+- The "Claude and GPT models" group (`3p-5h`, `3p-weekly`, anything
+  named Claude/GPT/Anthropic/OpenAI) is never shown and never used as a
+  fallback, even if it's the only group reported. Its buckets read 100%
+  when unused, which would look like a real meter.
+- No bucket stands in for another. Each row is drawn only from its own
+  bucket, and a bucket whose `window` doesn't match (say `gemini-5h`
+  marked weekly) is ignored.
 - If the Gemini 5-hour bucket is missing, the card says so inline
-  instead of drawing a bar. It never draws a meter from anything else.
+  instead of drawing a bar, even if a weekly bucket is present. The
+  Weekly row never appears without the Session row.
+- If the weekly bucket is missing or malformed, the Weekly row is simply
+  left out and the card looks exactly like the session-only card.
 
-The 5-hour window is shared by all Gemini models in Antigravity, not just
+Both windows are shared by all Gemini models in Antigravity, not just
 Neon. Each refresh starts a short-lived `agy` process (about 2 seconds).
 A window that hasn't started shows "not started".
 

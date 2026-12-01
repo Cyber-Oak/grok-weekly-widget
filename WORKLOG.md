@@ -53,3 +53,20 @@ Shared log for Claude sessions on **infinity** (desktop) and **forge** (ThinkPad
 **Tests:** `py_compile` OK; 44 synthetic checks pass (wrapped JSON, prefix `{`, login-URL text, port/PID/timestamp 429, null+camelCase, weekly-window `gemini-5h`, 3p never used, bad override, process-group kill on timeout); live `--once` prints `Neon 1.1% — session 12:35pm`; on-screen run shows loading then data, 6 px above the Claude card both times.
 
 **Loose ends / next steps:** Autostart with the new `Exec` not yet tested through a real login (lxsession); still not installed to `~/.local/bin`. Consider giving `claude-usage-widget.desktop` the same XDG-valid `Exec`.
+
+---
+
+## 2026-12-01 08:11 EST — Raspberry Pi
+
+**What I did:** Added the Gemini weekly bucket to `neon-usage-widget` (branch `neon-weekly`), per the owner's rule change: the card now shows a `Weekly` row under `Session` when `agy` reports a valid `gemini-weekly` bucket.
+
+- Same row format as Session (percent used from `remaining_fraction`, color thresholds, thin bar, reset from the bucket's own `reset_time`/`resetTime`, "not started" for epoch/missing), `ROW_GAP` (8 px) between rows as in the Claude card.
+- Shared `_is_bucket()` validation for both rows: excluded prefixes/words, Gemini group only, explicit `window` must match (`5h` / `weekly`), and neither canonical id ever matches the other's row. `null` snake_case still falls back to camelCase.
+- `extract_weekly()` never raises: missing or malformed weekly just omits the row; the Session row is unaffected. Weekly-only and 3p-only payloads still give the inline "Gemini session quota not reported" with no meter.
+- Rate-limited refresh keeps whichever rows the last good sample showed (Weekly only if that sample had real weekly data).
+- `--once`: `Neon 14% — session 12:35pm | weekly 4.2% — Dec 8`; unchanged single-reading format when there's no weekly bucket.
+- Added `test_neon_usage_widget.py` (stdlib `unittest`, no display needed) covering the existing parsing/classification/override/timeout logic plus the weekly cases. README and module docstring updated; the Claude/GPT exclusion and no-fallback rules are unchanged.
+
+**Tests:** `py_compile` OK; 63 unit tests pass; live `--once` printed both readings.
+
+**Loose ends / next steps:** Not installed, running widget not restarted, not merged or pushed. On-screen check of the two-row card still to do after install.

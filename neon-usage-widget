@@ -15,11 +15,15 @@ That command reports per-group quota buckets (remaining fraction and reset
 time). This widget never reads Antigravity's login or tokens; agy loads its
 own keyring session and refreshes it itself.
 
-Only the Gemini group's 5-hour bucket is shown. Buckets for the "Claude and
-GPT models" group are always ignored, and so is any weekly bucket. If the
-Gemini 5-hour bucket is missing, the card says so instead of drawing a
-meter. Refreshes every 10 minutes and backs off on rate limits. Set
-NEON_DEBUG=1 to print why a refresh failed to stderr.
+Only the Gemini group's buckets are shown: the 5-hour session bucket
+(gemini-5h) and, below it, the weekly bucket (gemini-weekly) when agy
+reports a valid one. Each row is drawn only from its own bucket; no bucket
+ever stands in for another. Buckets for the "Claude and GPT models" group
+are always ignored and never used as a fallback. If the Gemini 5-hour
+bucket is missing, the card says so instead of drawing a meter, even when
+a weekly bucket is present. A missing or malformed weekly bucket just
+leaves the Weekly row out. Refreshes every 10 minutes and backs off on rate
+limits. Set NEON_DEBUG=1 to print why a refresh failed to stderr.
 """
 
 from __future__ import annotations
@@ -43,6 +47,8 @@ from datetime import datetime, timedelta, timezone
 
 SESSION_BUCKET_ID = "gemini-5h"
 SESSION_WINDOW = "5h"
+WEEKLY_BUCKET_ID = "gemini-weekly"
+WEEKLY_WINDOW = "weekly"
 # Quota groups and buckets that must never be shown on this card.
 EXCLUDED_WORDS = ("claude", "gpt", "anthropic", "openai")
 EXCLUDED_BUCKET_PREFIXES = ("3p",)
@@ -78,6 +84,7 @@ GROK_RESERVE = 78
 CLAUDE_RESERVE = 118
 PAD_X = 12
 PAD_Y = 9
+ROW_GAP = 8
 BAR_H = 6
 ALPHA = 0.94
 
@@ -125,10 +132,12 @@ class Result:
         session: WindowUsage | None,
         retry_ms: int | None = None,
         rate_limited: bool = False,
+        weekly: WindowUsage | None = None,
     ) -> None:
         self.ok = ok
         self.text = text
         self.session = session
+        self.weekly = weekly
         self.retry_ms = retry_ms
         self.rate_limited = rate_limited
 
@@ -202,21 +211,36 @@ def is_gemini_group(group: dict) -> bool:
     return not _excluded(name)
 
 
-def is_session_bucket(bucket: dict) -> bool:
+KNOWN_BUCKETS = {SESSION_BUCKET_ID: SESSION_WINDOW, WEEKLY_BUCKET_ID: WEEKLY_WINDOW}
+
+
+def _is_bucket(bucket: dict, want_id: str) -> bool:
+    want_window = KNOWN_BUCKETS[want_id]
     bucket_id = bucket.get("id") or bucket.get("bucketId")
     if not isinstance(bucket_id, str):
         return False
-    lowered = bucket_id.lower()
+    lowered = bucket_id.strip().lower()
     if lowered.startswith(EXCLUDED_BUCKET_PREFIXES) or _excluded(bucket_id, bucket.get("name")):
         return False
     window = bucket.get("window")
-    if window is not None and (not isinstance(window, str) or window.strip().lower() != SESSION_WINDOW):
-        # An explicit window that isn't 5h (e.g. weekly) is never the session.
+    if window is not None and (not isinstance(window, str) or window.strip().lower() != want_window):
+        # An explicit window that doesn't match is never this bucket.
         return False
-    if lowered == SESSION_BUCKET_ID:
+    if lowered == want_id:
         return True
-    # Accept a renamed id only if it is clearly the Gemini 5-hour window.
+    if lowered in KNOWN_BUCKETS:
+        # The other known bucket id never stands in for this one.
+        return False
+    # Accept a renamed id only if it is clearly this Gemini window.
     return lowered.startswith("gemini") and window is not None
+
+
+def is_session_bucket(bucket: dict) -> bool:
+    return _is_bucket(bucket, SESSION_BUCKET_ID)
+
+
+def is_weekly_bucket(bucket: dict) -> bool:
+    return _is_bucket(bucket, WEEKLY_BUCKET_ID)
 
 
 def first_present(mapping: dict, *keys: str) -> object:
@@ -228,12 +252,17 @@ def first_present(mapping: dict, *keys: str) -> object:
     return None
 
 
-def extract_session(payload: dict) -> WindowUsage:
+def _groups(payload: dict) -> list:
     command = payload.get("command")
     data = command.get("data") if isinstance(command, dict) else None
     groups = data.get("groups") if isinstance(data, dict) else None
     if not isinstance(groups, list):
         raise UsageError(CHANGED_MSG)
+    return groups
+
+
+def _find_bucket(groups: list, matches) -> dict | None:
+    """First bucket in a Gemini group that `matches` accepts."""
     for group in groups:
         if not isinstance(group, dict) or not is_gemini_group(group):
             continue
@@ -241,15 +270,47 @@ def extract_session(payload: dict) -> WindowUsage:
         if not isinstance(buckets, list):
             continue
         for bucket in buckets:
-            if not isinstance(bucket, dict) or not is_session_bucket(bucket):
-                continue
-            remaining = as_fraction(first_present(bucket, "remaining_fraction", "remainingFraction"))
-            if remaining is None:
-                raise UsageError(CHANGED_MSG)
-            resets = parse_time(first_present(bucket, "reset_time", "resetTime"))
-            return WindowUsage((1.0 - remaining) * 100.0, resets)
-    # Deliberately no fallback to any other group or window.
-    raise UsageError(NO_SESSION_MSG, SLOW_RETRY_MS)
+            if isinstance(bucket, dict) and matches(bucket):
+                return bucket
+    return None
+
+
+def _window_usage(bucket: dict) -> WindowUsage | None:
+    remaining = as_fraction(first_present(bucket, "remaining_fraction", "remainingFraction"))
+    if remaining is None:
+        return None
+    resets = parse_time(first_present(bucket, "reset_time", "resetTime"))
+    return WindowUsage((1.0 - remaining) * 100.0, resets)
+
+
+def extract_session(payload: dict) -> WindowUsage:
+    bucket = _find_bucket(_groups(payload), is_session_bucket)
+    if bucket is None:
+        # Deliberately no fallback to any other group or window.
+        raise UsageError(NO_SESSION_MSG, SLOW_RETRY_MS)
+    window = _window_usage(bucket)
+    if window is None:
+        raise UsageError(CHANGED_MSG)
+    return window
+
+
+def extract_weekly(payload: dict) -> WindowUsage | None:
+    """The Gemini weekly bucket, or None if it's missing or malformed.
+
+    Never raises: a bad weekly bucket only leaves the Weekly row out.
+    """
+    try:
+        bucket = _find_bucket(_groups(payload), is_weekly_bucket)
+        return None if bucket is None else _window_usage(bucket)
+    except Exception as exc:
+        debug(f"ignoring weekly bucket: {type(exc).__name__}: {exc}")
+        return None
+
+
+def extract_usage(payload: dict) -> tuple[WindowUsage, WindowUsage | None]:
+    # The session bucket is required; weekly never substitutes for it.
+    session = extract_session(payload)
+    return session, extract_weekly(payload)
 
 
 def debug(message: str) -> None:
@@ -388,6 +449,10 @@ def format_reset(when: datetime) -> str:
     return f"{MONTHS[local.month - 1]} {local.day}"
 
 
+def _reset_text(window: WindowUsage) -> str:
+    return "not started" if window.resets_at is None else format_reset(window.resets_at)
+
+
 def format_session(window: WindowUsage) -> str:
     shown = format_percent(window.percent)
     if window.resets_at is None:
@@ -395,15 +460,22 @@ def format_session(window: WindowUsage) -> str:
     return f"Neon {shown}% — session {format_reset(window.resets_at)}"
 
 
+def format_usage(session: WindowUsage, weekly: WindowUsage | None) -> str:
+    text = format_session(session)
+    if weekly is None:
+        return text
+    return f"{text} | weekly {format_percent(weekly.percent)}% — {_reset_text(weekly)}"
+
+
 def read_usage() -> Result:
     try:
-        session = extract_session(run_agy_usage())
+        session, weekly = extract_usage(run_agy_usage())
     except UsageError as exc:
         return Result(False, exc.message, None, exc.retry_ms, exc.rate_limited)
     except Exception as exc:
         debug(f"unexpected {type(exc).__name__}: {exc}")
         return Result(False, UNAVAILABLE_MSG, None)
-    return Result(True, format_session(session), session)
+    return Result(True, format_usage(session, weekly), session, weekly=weekly)
 
 
 def bar_color(percent: float) -> str:
@@ -692,7 +764,7 @@ def draw_bar(canvas: tk.Canvas, percent: float | None) -> None:
 
 
 class Row:
-    """The session window: name and percent left, reset time right, bar below."""
+    """One quota window: name and percent left, reset time right, bar below."""
 
     def __init__(self, parent: tk.Misc, name: str, fonts: dict) -> None:
         self.percent: float | None = None
@@ -736,6 +808,7 @@ class UsageWidget(tk.Tk):
         self._timer: str | None = None
         self._backoff_ms = 0
         self._has_data = False
+        self._has_week = False
         self._updated_at = ""
 
         family = pick_family(self)
@@ -763,9 +836,10 @@ class UsageWidget(tk.Tk):
             wraplength=CARD_W - PAD_X * 2 - 2,
         )
         self.session = Row(self.inner, "Session", fonts)
+        self.week = Row(self.inner, "Weekly", fonts)
         # No meter chrome until the first real Gemini session sample arrives.
         self.error.configure(text="loading…", fg=FG_MUTED)
-        self._show(session=False, error=True)
+        self._show(session=False, week=False, error=True)
         self._sync_place()
         pin_to_desktop(self.winfo_id())
 
@@ -778,13 +852,16 @@ class UsageWidget(tk.Tk):
         self.after(800, self._sync_place)
         self.after(PLACE_MS, self._place_tick)
 
-    def _show(self, session: bool, error: bool = False) -> None:
-        for widget in (self.error, self.session.frame):
+    def _show(self, session: bool, week: bool, error: bool = False) -> None:
+        for widget in (self.error, self.session.frame, self.week.frame):
             widget.pack_forget()
         if error:
             self.error.pack(fill="x")
         if session:
             self.session.frame.pack(fill="x", pady=(4, 0) if error else (0, 0))
+            # The Weekly row only ever appears under a real Session row.
+            if week:
+                self.week.frame.pack(fill="x", pady=(ROW_GAP, 0))
 
     def _sync_place(self) -> None:
         if not self._alive:
@@ -846,22 +923,25 @@ class UsageWidget(tk.Tk):
             else:
                 self._backoff_ms = 0
                 delay = result.retry_ms or RETRY_MS
-            # A meter is only ever drawn from real Gemini session data. A
-            # rate-limited refresh keeps the last real reading visible, and
-            # keeps the time it was taken so it's clearly an older sample.
+            # A meter is only ever drawn from real Gemini data. A
+            # rate-limited refresh keeps the last real reading(s) visible,
+            # and keeps the time it was taken so it's clearly an older sample.
             keep = self._has_data and result.rate_limited
             self.error.configure(text=text, fg=ERROR_FG)
             self.updated.configure(text=f"{self._updated_at} · retrying" if keep else "retrying")
-            self._show(session=keep, error=True)
+            self._show(session=keep, week=keep and self._has_week, error=True)
             self._sync_place()
             self._arm_timer(delay)
             return
         self._backoff_ms = 0
         self._has_data = True
         self.session.set(result.session)
+        self._has_week = result.weekly is not None
+        if self._has_week:
+            self.week.set(result.weekly)
         self._updated_at = datetime.now().strftime("%-I:%M%p").lower()
         self.updated.configure(text=self._updated_at)
-        self._show(session=True)
+        self._show(session=True, week=self._has_week)
         self._sync_place()
 
 
