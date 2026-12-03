@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Grok Bot usage
+Type=Application
+Exec=sh -c 'sleep 5; exec "$HOME/.local/bin/grokbot-usage-widget"'
+Terminal=false
+Comment=Grok Bot fleet weekly usage widget, sits beside the Grok card.
+Categories=Utility;
+StartupNotify=false

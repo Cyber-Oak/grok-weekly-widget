@@ -2,8 +2,9 @@
 
 A tiny Conky-style desktop widget that shows your Grok weekly usage, with
 optional companion cards for Claude Code usage and Antigravity's Gemini
-(Neon) session and weekly usage stacked right above it: no title bar, pinned above
-the taskbar, under everything else.
+(Neon) session and weekly usage stacked right above it, plus a Grok Bot fleet
+card that sits beside the Grok card: no title bar, pinned above the
+taskbar, under everything else.
 
 <!-- Add a screenshot: save it as screenshot.png in the repo root and uncomment the line below -->
 <!-- ![Grok, Claude and Neon usage widgets](screenshot.png) -->
@@ -25,15 +26,27 @@ the taskbar, under everything else.
   each with its own bar and reset time. It asks `agy`
   itself, via its read-only `/usage` command, and stacks directly above
   the Claude card (or above the Grok card if Claude isn't running).
+- **Grok Bot fleet usage (new):** `grokbot-usage-widget` shows the weekly
+  usage of a Grok Bot fleet, which is a separate pool from Grok CLI usage.
+  There is no CLI and no public API for that number, so the card never
+  touches the desktop app's credential store or its private API. Instead,
+  something in the fleet publishes a tiny summary file (the keys
+  `percent_used`, `captured_at` and `next_reset`), a pull step copies it to
+  `~/grokbot-fleet/fleet-usage.json`, and the card displays it. The card
+  also reads the Grok Bot desktop app's own plaintext usage cache when
+  one exists, and shows whichever reading is newer. A reading older than
+  a day keeps its percent but asks for a refresh. `grokbot-fleet-pull.py`
+  is a reference pull step that fetches the file from Google Drive by
+  file ID; any transport that lands the JSON in place works.
 - Refreshes every 10 minutes; retries quickly on failure (and backs off
   on rate limits)
 - `--once` prints the usage text and exits (handy for scripts)
 
 ## The look
 
-The slim Grok card, the Claude card and the Neon card share one design: a
+The slim Grok card, the Claude card, the Neon card and the Grok Bot card share one design: a
 dark, slightly translucent card with a hairline border, a small colored dot
-and all-caps title (blue for Grok, orange for Claude, violet for Neon), a
+and all-caps title (blue for Grok, orange for Claude, violet for Neon, a second blue for Grok Bot), a
 "last updated" time in the corner, and thin rounded bars. Errors show inline in a soft red
 in place of the bars. Nunito Sans is used if installed, otherwise
 DejaVu Sans or your default font.
@@ -46,9 +59,12 @@ DejaVu Sans or your default font.
 | `grok-weekly-widget-pi` | Slim version, with the new look. Generic EWMH window hints, no KWin scripting. Auto-refreshes an expired token under the same lock the Grok CLI uses. Tested on Raspberry Pi OS. |
 | `claude-usage-widget` | Claude Code usage card. Same generic EWMH approach and look as the slim version; stacks above whichever Grok widget is running (or reserves its spot if none is). |
 | `neon-usage-widget` | Antigravity Gemini (Neon) session + weekly card. Same look and EWMH approach; stacks above the Claude card, else above the Grok card, else reserves both their spots. |
+| `grokbot-usage-widget` | Grok Bot fleet weekly card. Same look and EWMH approach; sits left of the Grok card, bottoms aligned. Reads a published summary file and the desktop app's plaintext usage cache, never its credential store. |
+| `grokbot-fleet-pull.py` | Reference pull step for the Grok Bot card: downloads the summary JSON from Google Drive by file ID, validates it, and replaces the local copy atomically. |
 
 Pick the Grok variant that matches your setup, and add the Claude card if
-you use Claude Code and the Neon card if you use the Antigravity CLI. All are single Python files with no dependencies
+you use Claude Code, the Neon card if you use the Antigravity CLI, and
+the Grok Bot card if you run a Grok Bot fleet. All are single Python files with no dependencies
 beyond the standard library and Tkinter.
 
 ## Requirements
@@ -63,9 +79,13 @@ beyond the standard library and Tkinter.
   `agy` on `PATH`, then in `~/.local/bin`; set `NEON_AGY_BIN` to point
   elsewhere (if set, it is used as-is, with no fallback, and a bad path
   is reported on the card).
+- For the Grok Bot card: something in the fleet that publishes the
+  three-field summary JSON on a schedule, plus a pull step (a cron job
+  running `grokbot-fleet-pull.py`, or any equivalent). No Grok Bot login
+  is needed on the machine that shows the card.
 - X11 or XWayland. The full variant targets KDE/KWin; the slim variant,
-  the Claude card and the Neon card work on any EWMH-compliant window
-  manager.
+  the Claude card, the Neon card and the Grok Bot card work on any
+  EWMH-compliant window manager.
 
 ## Install
 
@@ -99,11 +119,36 @@ something like `Neon 14% — session 12:35pm | weekly 4.2% — Dec 8` (just
 `Neon 14% — session 12:35pm` when `agy` reports no weekly bucket). Set
 `NEON_DEBUG=1` to see why a refresh failed.
 
+For the Grok Bot card:
+
+```sh
+cp grokbot-usage-widget ~/.local/bin/
+chmod +x ~/.local/bin/grokbot-usage-widget
+cp grokbot-usage-widget.desktop ~/.config/autostart/
+mkdir -p ~/grokbot-fleet
+cp grokbot-fleet-pull.py ~/grokbot-fleet/pull.py
+echo YOUR_FILE_ID > ~/grokbot-fleet/drive-file-id
+```
+
+The file ID is the bare ID from the Drive file's link, and the file must
+be shared as "anyone with the link" for the download to work. Run the
+pull once by hand, then check the card:
+
+```sh
+python3 ~/grokbot-fleet/pull.py
+grokbot-usage-widget --once
+```
+
+Then add a cron entry that runs the pull every 10 minutes:
+`*/10 * * * * /usr/bin/python3 $HOME/grokbot-fleet/pull.py`.
+
+
 To run the unit tests (stdlib only, no display needed):
 `python3 -B -m unittest -v test_neon_usage_widget`.
 
 Log out and back in, or just run `grok-weekly-widget` (and
-`claude-usage-widget` / `neon-usage-widget`) to try it now. The Neon
+`claude-usage-widget` / `neon-usage-widget` / `grokbot-usage-widget`)
+to try it now. The Neon
 entry waits a few seconds longer at login so the Claude card is placed
 first; every card re-checks its position every 15 seconds anyway. On KDE, the optional
 [KWin window rule](kwin-window-rule.md) makes KWin enforce the widget
@@ -111,6 +156,11 @@ behavior persistently.
 
 ## Security notes
 
+- The Grok Bot card reads no credentials at all. Its inputs are a
+  published summary file containing three values (a percent and two
+  timestamps) and the desktop app's
+  plaintext usage cache. It never decrypts the app's credential store,
+  never calls its private API, and never refreshes a token.
 - Your tokens never leave their login files (`~/.grok/auth.json`,
   `~/.claude/.credentials.json`, both mode `0600`). The widgets read
   them at runtime and never log or print them.
@@ -121,15 +171,18 @@ behavior persistently.
   doesn't call a model, so checking costs no quota. `ANTIGRAVITY_*`
   variables are stripped from its environment so it never attaches to a
   running `agy` session.
-- HTTP redirects are refused outright, so a bearer token can't leak to
-  a redirected host.
+- HTTP redirects are refused outright on the authenticated widgets, so
+  a bearer token can't leak to a redirected host. The Grok Bot pull step
+  is the one exception: it follows Google Drive's download redirect, and
+  it sends no token.
 - Token refreshes are done under the same lock the matching CLI uses (so
   a one-time refresh token is never spent twice) and written back
   atomically with `0600` permissions.
 - The only network destinations are Grok's own API and auth endpoints,
   and Anthropic's (`api.anthropic.com`, `platform.claude.com`) for the
   Claude card. The Neon card makes no network requests itself; `agy`
-  talks to Google as it normally does.
+  talks to Google as it normally does. The Grok Bot card makes no network
+  requests itself either; its pull step downloads from `drive.google.com`.
 
 ## Caveat
 

@@ -70,3 +70,16 @@ Shared log for Claude sessions on **infinity** (desktop) and **forge** (ThinkPad
 **Tests:** `py_compile` OK; 63 unit tests pass; live `--once` printed both readings.
 
 **Loose ends / next steps:** Not installed, running widget not restarted, not merged or pushed. On-screen check of the two-row card still to do after install.
+
+## 2026-12-03 — Grok Bot fleet card
+
+**What I did:** Added `grokbot-usage-widget`, a fourth card showing Grok Bot fleet weekly usage, plus `grokbot-fleet-pull.py`, a reference pull step, and README coverage.
+
+- No CLI or public API exists for fleet usage, and the desktop app private API was rejected as a data source (credential store decryption, an anti-abuse header to imitate, and a token lifecycle that strands a read-only card). The card merges two safe sources, newest reading wins: a three-field summary JSON published by the fleet itself, and the desktop app plaintext usage cache.
+- Same look and EWMH approach as the other cards; sits left of the Grok card, bottoms aligned, and re-checks its position every 15 seconds.
+- Readings older than 24 hours keep the percent and show an "open Grok Bot to refresh" prompt.
+- The pull step validates the download (finite numeric percent, parseable timestamps) before atomically replacing the local copy, and reads the Drive file ID from a local config file, so no identifiers live in the code.
+
+**Tests:** `py_compile` OK; `--once` verified against a live app cache reading and a published file; the card ran through a full publish, pull, display cycle on the desktop. Pre-publication review by Neon caught validation, placement, and README issues; all fixed before pushing.
+
+**Loose ends / next steps:** A screenshot of the four-card column would suit the README screenshot placeholder.

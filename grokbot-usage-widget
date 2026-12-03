@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""Desktop widget for Grok Bot fleet weekly usage.
+
+Fourth card in the usage-card family. It sits beside the Grok card, at
+the foot of the column. It shows the fleet's weekly usage percent, the time that reading was taken,
+and when the pool resets. Nothing else.
+
+Two local data sources, newest reading wins:
+
+1. The fleet publish file, ~/grokbot-fleet/fleet-usage.json, written by a
+   pull step that fetches the summary from wherever the fleet publishes it:
+       {"percent_used": 43.5, "captured_at": <epoch s>, "next_reset": <epoch s>}
+   (ISO 8601 strings are also accepted for the two times.)
+2. The Grok Bot desktop app's own plaintext usage cache, in
+   ~/.config/Grok Bot/sand-client-persistence/*.blob: the blob whose JSON
+   carries percentUsed, nextResetMs and readAtMs. The app rewrites it when
+   it fetches usage, so opening Grok Bot on this Pi refreshes the card with
+   live server numbers.
+
+This widget never reads the app's secret store, never decrypts anything,
+never calls the fleet's private API, and never refreshes any token. If the
+newest reading is older than a day, the card keeps the last percent visible
+and asks for a refresh: "open Grok Bot to refresh". Refreshes
+every 10 minutes, like the other cards.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import ctypes.util
+import glob
+import json
+import math
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+import tkinter.font as tkfont
+from datetime import datetime, timedelta, timezone
+
+FLEET_FILE = os.path.expanduser("~/grokbot-fleet/fleet-usage.json")
+CACHE_DIR = os.path.expanduser("~/.config/Grok Bot/sand-client-persistence")
+STALE_AFTER = timedelta(hours=24)
+
+NO_DATA_MSG = "no reading yet"
+STALE_MSG = "open Grok Bot to refresh"
+
+REFRESH_MS = 10 * 60 * 1000
+RETRY_MS = 60 * 1000
+PLACE_MS = 15 * 1000
+
+# Card geometry is shared with the other three cards: same width, and this
+# one shares the Grok card's bottom edge at the foot of the column.
+CARD_W = 261
+EDGE_GAP = 5
+PANEL_GAP = 6
+STACK_GAP = 6
+GROK_RESERVE = 78
+CLAUDE_RESERVE = 118
+NEON_RESERVE = 118
+PAD_X = 12
+PAD_Y = 9
+BAR_H = 6
+ALPHA = 0.94
+
+GROK_TITLE = "Grok usage"
+CLAUDE_TITLE = "Claude usage"
+NEON_TITLE = "Neon usage"
+WINDOW_TITLE = "Grok Bot usage"
+
+BG = "#16171a"
+BORDER = "#2c2d33"
+FG = "#f4f4f5"
+FG_DIM = "#b4b4bd"
+FG_MUTED = "#7c7c87"
+TRACK = "#2a2b31"
+ACCENT = "#9fb4ff"
+GREEN = "#3dd68c"
+AMBER = "#f5b942"
+RED = "#ff5d64"
+ERROR_FG = "#ffd0cc"
+
+MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+class Reading:
+    """One usage sample: percent used, when taken, when the pool resets."""
+
+    def __init__(self, percent: float, taken_at: datetime, resets_at: datetime | None) -> None:
+        self.percent = percent
+        self.taken_at = taken_at
+        self.resets_at = resets_at
+
+
+class Result:
+    def __init__(self, reading: Reading | None) -> None:
+        self.reading = reading
+
+
+def _parse_time(value: object) -> datetime | None:
+    """Epoch seconds, epoch milliseconds, or ISO 8601 -> aware datetime."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value > 0:
+        seconds = float(value) / 1000.0 if value > 10_000_000_000 else float(value)
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    return None
+
+
+def _valid_percent(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _read_fleet_file() -> Reading | None:
+    try:
+        with open(FLEET_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    percent = data.get("percent_used")
+    taken = _parse_time(data.get("captured_at"))
+    if not _valid_percent(percent) or taken is None:
+        return None
+    return Reading(float(percent), taken, _parse_time(data.get("next_reset")))
+
+
+def _find_usage(node: object, read_at: object = None) -> tuple[dict, object] | None:
+    """Locate the usage dict in a cache blob, however deeply it is nested.
+
+    The app wraps it: {"value": {"reading": {"usage": {"percentUsed": ...},
+    "readAtMs": ...}}}. Walk the tree carrying the nearest readAtMs seen on
+    the path down, and return (usage dict, readAtMs) for the first dict that
+    carries percentUsed.
+    """
+    if isinstance(node, dict):
+        if "readAtMs" in node:
+            read_at = node.get("readAtMs")
+        percent = node.get("percentUsed")
+        if isinstance(percent, (int, float)) and not isinstance(percent, bool):
+            return node, read_at
+        for value in node.values():
+            found = _find_usage(value, read_at)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_usage(item, read_at)
+            if found is not None:
+                return found
+    return None
+
+
+def _read_app_cache() -> Reading | None:
+    best: Reading | None = None
+    for path in glob.glob(os.path.join(CACHE_DIR, "*.blob")):
+        try:
+            with open(path, "r", encoding="utf-8", errors="strict") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        found = _find_usage(data)
+        if found is None:
+            continue
+        usage, read_at = found
+        percent = usage.get("percentUsed")
+        taken = _parse_time(read_at)
+        if not _valid_percent(percent) or taken is None:
+            continue
+        reading = Reading(float(percent), taken, _parse_time(usage.get("nextResetMs")))
+        if best is None or reading.taken_at > best.taken_at:
+            best = reading
+    return best
+
+
+def read_usage() -> Result:
+    candidates = [r for r in (_read_fleet_file(), _read_app_cache()) if r is not None]
+    if not candidates:
+        return Result(None)
+    return Result(max(candidates, key=lambda r: r.taken_at))
+
+
+def format_taken(when: datetime) -> str:
+    local = when.astimezone()
+    now = datetime.now().astimezone()
+    stamp = local.strftime("%-I:%M%p").lower()
+    if local.date() == now.date():
+        return stamp
+    return f"{MONTHS[local.month - 1]} {local.day}, {stamp}"
+
+
+def format_percent(value: float) -> str:
+    rounded = round(float(value), 1)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return str(int(round(rounded)))
+    return f"{rounded:.1f}"
+
+
+def format_reset(when: datetime) -> str:
+    local = when.astimezone()
+    local = (local + timedelta(seconds=30)).replace(second=0, microsecond=0)
+    now = datetime.now(local.tzinfo)
+    if timedelta(0) <= local - now <= timedelta(hours=18):
+        return local.strftime("%-I:%M%p").lower()
+    return f"{MONTHS[local.month - 1]} {local.day}"
+
+
+
+def bar_color(percent: float) -> str:
+    if percent >= 90:
+        return RED
+    if percent >= 70:
+        return AMBER
+    return GREEN
+
+
+def pick_family(root: tk.Misc) -> str:
+    families = set(tkfont.families(root))
+    for name in ("Nunito Sans", "Nunito", "DejaVu Sans", "Liberation Sans"):
+        if name in families:
+            return name
+    return tkfont.nametofont("TkDefaultFont").cget("family")
+
+
+
+
+def _load_x11():
+    libname = ctypes.util.find_library("X11")
+    if not libname:
+        return None
+    try:
+        x11 = ctypes.CDLL(libname)
+    except OSError:
+        return None
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    x11.XGetGeometry.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XGetGeometry.restype = ctypes.c_int
+    x11.XTranslateCoordinates.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    x11.XTranslateCoordinates.restype = ctypes.c_int
+    x11.XChangeProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int,
+    ]
+    x11.XQueryTree.restype = ctypes.c_int
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint),
+    ]
+    return x11
+
+
+def _x_property(x11, display, window: int, name: str, want_format: int):
+    atom = x11.XInternAtom(display, name.encode(), False)
+    actual_type = ctypes.c_ulong()
+    actual_format = ctypes.c_int()
+    count = ctypes.c_ulong()
+    leftover = ctypes.c_ulong()
+    raw = ctypes.c_void_p()
+    status = x11.XGetWindowProperty(
+        display, window, atom, 0, 1024, False, 0,
+        ctypes.byref(actual_type), ctypes.byref(actual_format),
+        ctypes.byref(count), ctypes.byref(leftover), ctypes.byref(raw),
+    )
+    if status != 0 or not raw or count.value == 0 or actual_format.value != want_format:
+        if raw:
+            x11.XFree(raw)
+        return None
+    if want_format == 32:
+        data = ctypes.cast(raw, ctypes.POINTER(ctypes.c_ulong))
+        value = [int(data[index]) for index in range(count.value)]
+    else:
+        value = ctypes.string_at(raw, count.value).split(b"\x00", 1)[0]
+    x11.XFree(raw)
+    return value
+
+
+def _x_cardinals(x11, display, window: int, name: str):
+    return _x_property(x11, display, window, name, 32)
+
+
+def _x_text(x11, display, window: int, name: str) -> str | None:
+    raw = _x_property(x11, display, window, name, 8)
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        return raw.decode("latin-1", "replace")
+
+
+@contextlib.contextmanager
+def _x_display():
+    x11 = _load_x11()
+    if x11 is None:
+        yield None, None
+        return
+    display = x11.XOpenDisplay(None)
+    if not display:
+        yield None, None
+        return
+    try:
+        yield x11, display
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def bottom_taskbar(screen_w: int, screen_h: int):
+    with _x_display() as (x11, display):
+        if x11 is None:
+            return None
+        try:
+            root = x11.XDefaultRootWindow(display)
+            clients = _x_cardinals(x11, display, root, "_NET_CLIENT_LIST") or []
+            best = None
+            for window in clients:
+                strut = _x_cardinals(x11, display, window, "_NET_WM_STRUT_PARTIAL")
+                if not strut or len(strut) < 12 or strut[3] <= 0:
+                    continue
+                start_x, end_x = strut[10], strut[11]
+                if end_x < start_x:
+                    continue
+                rect = (start_x, screen_h - int(strut[3]), end_x - start_x + 1, int(strut[3]))
+                if rect[2] <= 0 or rect[1] < 0 or rect[1] > screen_h:
+                    continue
+                if best is None or rect[2] > best[2]:
+                    best = rect
+            if best is None or best[0] >= screen_w or best[1] >= screen_h:
+                return None
+            return best
+        except Exception:
+            return None
+
+
+def find_windows(titles: tuple[str, ...]) -> dict:
+    """Return {title: (x, y, width, height)} for mapped client windows."""
+    found: dict = {}
+    with _x_display() as (x11, display):
+        if x11 is None:
+            return found
+        try:
+            root = x11.XDefaultRootWindow(display)
+            clients = _x_cardinals(x11, display, root, "_NET_CLIENT_LIST") or []
+            for window in clients:
+                title = _x_text(x11, display, window, "_NET_WM_NAME")
+                if title not in titles:
+                    title = _x_text(x11, display, window, "WM_NAME")
+                if title not in titles or title in found:
+                    continue
+                root_ret = ctypes.c_ulong()
+                rx, ry = ctypes.c_int(), ctypes.c_int()
+                width, height = ctypes.c_uint(), ctypes.c_uint()
+                border, depth = ctypes.c_uint(), ctypes.c_uint()
+                if not x11.XGetGeometry(
+                    display, window, ctypes.byref(root_ret),
+                    ctypes.byref(rx), ctypes.byref(ry),
+                    ctypes.byref(width), ctypes.byref(height),
+                    ctypes.byref(border), ctypes.byref(depth),
+                ):
+                    continue
+                abs_x, abs_y = ctypes.c_int(), ctypes.c_int()
+                child = ctypes.c_ulong()
+                if not x11.XTranslateCoordinates(
+                    display, window, root, 0, 0,
+                    ctypes.byref(abs_x), ctypes.byref(abs_y), ctypes.byref(child),
+                ):
+                    continue
+                if width.value <= 0 or height.value <= 0:
+                    continue
+                found[title] = (int(abs_x.value), int(abs_y.value), int(width.value), int(height.value))
+        except Exception:
+            return found
+    return found
+
+
+
+
+def stack_position(width: int, height: int, screen_w: int, screen_h: int) -> tuple[int, int]:
+    """Top-left corner for this card: LEFT of the Grok card, bottoms aligned,
+    so it sits at the foot of the column next to Grok. Bottom alignment
+    means the card grows upward (never into the taskbar) when its stale
+    status line appears, and the card never extends the column upward.
+    Falls back to left of Claude, then left of Neon, then the reserved
+    spot at the top of the column if no other card is running."""
+    windows = find_windows((GROK_TITLE, CLAUDE_TITLE, NEON_TITLE))
+    anchor = windows.get(GROK_TITLE) or windows.get(CLAUDE_TITLE) or windows.get(NEON_TITLE)
+    if anchor:
+        ax, ay, _aw, ah = anchor
+        return max(0, ax - STACK_GAP - width), max(0, ay + ah - height)
+    panel = bottom_taskbar(screen_w, screen_h)
+    if panel:
+        panel_x, panel_y, panel_w, _panel_h = panel
+        x = panel_x + panel_w - width - EDGE_GAP
+        y = panel_y - PANEL_GAP - height
+        x = min(max(x, panel_x), max(panel_x, panel_x + panel_w - width))
+        return max(0, x), max(0, y)
+    return max(0, screen_w - width - EDGE_GAP), max(0, screen_h - height - 12)
+
+
+def _x_change(x11, display, window: int, prop: str, prop_type: int, data, count: int) -> None:
+    atom = x11.XInternAtom(display, prop.encode(), False)
+    x11.XChangeProperty(
+        display, window, atom, prop_type, 32, 0,
+        ctypes.cast(data, ctypes.POINTER(ctypes.c_ubyte)), count,
+    )
+
+
+def pin_to_desktop(window_id: int) -> None:
+    with _x_display() as (x11, display):
+        if x11 is None:
+            return
+        try:
+            root = x11.XDefaultRootWindow(display)
+            targets = [int(window_id)]
+            parent = ctypes.c_ulong()
+            root_ret = ctypes.c_ulong()
+            children = ctypes.c_void_p()
+            count = ctypes.c_uint()
+            if x11.XQueryTree(
+                display, int(window_id),
+                ctypes.byref(root_ret), ctypes.byref(parent),
+                ctypes.byref(children), ctypes.byref(count),
+            ):
+                if children:
+                    x11.XFree(children)
+                parent_id = int(parent.value)
+                if parent_id and parent_id not in (int(root), int(window_id)):
+                    targets.append(parent_id)
+
+            class MotifHints(ctypes.Structure):
+                _fields_ = [
+                    ("flags", ctypes.c_ulong),
+                    ("functions", ctypes.c_ulong),
+                    ("decorations", ctypes.c_ulong),
+                    ("input_mode", ctypes.c_long),
+                    ("status", ctypes.c_ulong),
+                ]
+
+            hints = MotifHints(2, 0, 0, 0, 0)
+            states = (ctypes.c_ulong * 4)(*(
+                x11.XInternAtom(display, name.encode(), False)
+                for name in (
+                    "_NET_WM_STATE_BELOW",
+                    "_NET_WM_STATE_SKIP_TASKBAR",
+                    "_NET_WM_STATE_SKIP_PAGER",
+                    "_NET_WM_STATE_STICKY",
+                )
+            ))
+            normal = (ctypes.c_ulong * 1)(x11.XInternAtom(display, b"_NET_WM_WINDOW_TYPE_NORMAL", False))
+            xa_atom = 4
+            motif = x11.XInternAtom(display, b"_MOTIF_WM_HINTS", False)
+            for target in targets:
+                _x_change(x11, display, target, "_MOTIF_WM_HINTS", motif, ctypes.byref(hints), 5)
+                _x_change(x11, display, target, "_NET_WM_STATE", xa_atom, states, 4)
+                _x_change(x11, display, target, "_NET_WM_WINDOW_TYPE", xa_atom, normal, 1)
+            x11.XFlush(display)
+        except Exception:
+            return
+
+
+def draw_bar(canvas: tk.Canvas, percent: float | None) -> None:
+    width = canvas.winfo_width()
+    height = canvas.winfo_height()
+    if width < height * 2 or height < 2:
+        return
+    canvas.delete("all")
+    mid = height / 2
+    canvas.create_line(mid, mid, width - mid, mid, width=height, fill=TRACK, capstyle="round")
+    if percent is None:
+        return
+    fraction = max(0.0, min(percent, 100.0)) / 100.0
+    end = mid + (width - height) * fraction
+    if fraction > 0:
+        canvas.create_line(mid, mid, end, mid, width=height, fill=bar_color(percent), capstyle="round")
+
+
+
+
+class Row:
+    """One quota window: name and percent left, reset time right, bar below."""
+
+    def __init__(self, parent: tk.Misc, name: str, fonts: dict) -> None:
+        self.percent: float | None = None
+        self.frame = tk.Frame(parent, bg=BG)
+        head = tk.Frame(self.frame, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text=name, bg=BG, fg=FG_DIM, font=fonts["row"]).pack(side="left")
+        self.pct = tk.Label(head, text="…", bg=BG, fg=FG, font=fonts["pct"])
+        self.pct.pack(side="left", padx=(6, 0))
+        self.reset = tk.Label(head, text="", bg=BG, fg=FG_MUTED, font=fonts["small"])
+        self.reset.pack(side="right")
+        self.bar = tk.Canvas(self.frame, height=BAR_H, bg=BG, highlightthickness=0, bd=0)
+        self.bar.pack(fill="x", pady=(3, 0))
+        self.bar.bind("<Configure>", lambda _event: self.draw())
+
+    def set(self, window: Reading) -> None:
+        self.percent = window.percent
+        self.pct.configure(text=f"{format_percent(window.percent)}%", fg=bar_color(window.percent))
+        if window.resets_at is None:
+            self.reset.configure(text="not started")
+        else:
+            self.reset.configure(text=f"resets {format_reset(window.resets_at)}")
+        self.draw()
+
+    def draw(self) -> None:
+        draw_bar(self.bar, self.percent)
+
+
+
+
+class UsageWidget(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__(className="grokbot-usage-widget")
+        self.title(WINDOW_TITLE)
+        self.configure(bg=BORDER)
+        self.resizable(False, False)
+        with contextlib.suppress(tk.TclError):
+            self.attributes("-alpha", ALPHA)
+
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._alive = True
+        self._timer: str | None = None
+
+        family = pick_family(self)
+        fonts = {
+            "title": tkfont.Font(family=family, size=9, weight="bold"),
+            "row": tkfont.Font(family=family, size=10),
+            "pct": tkfont.Font(family=family, size=10, weight="bold"),
+            "small": tkfont.Font(family=family, size=9),
+        }
+
+        outer = tk.Frame(self, bg=BORDER, padx=1, pady=1)
+        outer.pack(fill="both", expand=True)
+        self.inner = tk.Frame(outer, bg=BG, padx=PAD_X, pady=PAD_Y)
+        self.inner.pack(fill="both", expand=True)
+
+        head = tk.Frame(self.inner, bg=BG)
+        head.pack(fill="x", pady=(0, 4))
+        tk.Label(head, text="\u25cf", bg=BG, fg=ACCENT, font=fonts["small"]).pack(side="left")
+        tk.Label(head, text="GROK BOT", bg=BG, fg=FG, font=fonts["title"]).pack(side="left", padx=(4, 0))
+        self.updated = tk.Label(head, text="", bg=BG, fg=FG_MUTED, font=fonts["small"])
+        self.updated.pack(side="right")
+
+        self.status = tk.Label(
+            self.inner, text="", bg=BG, fg=ERROR_FG, font=fonts["row"], anchor="w", justify="left",
+            wraplength=CARD_W - PAD_X * 2 - 2,
+        )
+        self.week = Row(self.inner, "Weekly", fonts)
+        self.status.configure(text="loading\u2026", fg=FG_MUTED)
+        self._show(row=False, status=True)
+        self._sync_place()
+        pin_to_desktop(self.winfo_id())
+
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+
+        self.refresh_now()
+        self._arm_timer()
+        self.after(150, self._poll)
+        self.after(400, lambda: pin_to_desktop(self.winfo_id()))
+        self.after(800, self._sync_place)
+        self.after(PLACE_MS, self._place_tick)
+
+    def _show(self, row: bool, status: bool = False) -> None:
+        for widget in (self.status, self.week.frame):
+            widget.pack_forget()
+        if row:
+            self.week.frame.pack(fill="x")
+        if status:
+            self.status.pack(fill="x", pady=(4, 0) if row else (0, 0))
+
+    def _sync_place(self) -> None:
+        if not self._alive:
+            return
+        self.update_idletasks()
+        height = self.winfo_reqheight()
+        x, y = stack_position(CARD_W, height, self.winfo_screenwidth(), self.winfo_screenheight())
+        self.geometry(f"{CARD_W}x{height}+{x}+{y}")
+
+    def _arm_timer(self, delay_ms: int = REFRESH_MS) -> None:
+        if not self._alive:
+            return
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+            self._timer = None
+        self._timer = self.after(delay_ms, self._on_timer)
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        self.refresh_now()
+        self._arm_timer()
+
+    def _place_tick(self) -> None:
+        if not self._alive:
+            return
+        self._sync_place()
+        self.after(PLACE_MS, self._place_tick)
+
+    def refresh_now(self) -> None:
+        if not self._alive or not self._lock.acquire(blocking=False):
+            return
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def _worker(self) -> None:
+        try:
+            self._queue.put(read_usage())
+        finally:
+            self._lock.release()
+
+    def _poll(self) -> None:
+        if not self._alive:
+            return
+        latest = None
+        try:
+            while True:
+                latest = self._queue.get_nowait()
+        except queue.Empty:
+            pass
+        self.after(200, self._poll)
+        if latest is not None:
+            self.apply(latest)
+
+    def apply(self, result: Result) -> None:
+        reading = result.reading
+        if reading is None:
+            self.updated.configure(text="")
+            self.status.configure(text=NO_DATA_MSG + " \u00b7 " + STALE_MSG, fg=ERROR_FG)
+            self._show(row=False, status=True)
+            self._sync_place()
+            self._arm_timer(RETRY_MS)
+            return
+        self.week.set(reading)
+        self.updated.configure(text=format_taken(reading.taken_at))
+        age = datetime.now(timezone.utc) - reading.taken_at.astimezone(timezone.utc)
+        if age > STALE_AFTER:
+            self.status.configure(text=STALE_MSG, fg=AMBER)
+            self._show(row=True, status=True)
+        else:
+            self._show(row=True, status=False)
+        self._sync_place()
+        self._arm_timer()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--once"]:
+        reading = read_usage().reading
+        if reading is None:
+            print(NO_DATA_MSG)
+            return 0
+        reset = format_reset(reading.resets_at) if reading.resets_at else "unknown"
+        print(f"{format_percent(reading.percent)}% used, taken {format_taken(reading.taken_at)}, resets {reset}")
+        return 0
+    widget = UsageWidget()
+    widget.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
